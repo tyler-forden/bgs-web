@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>API token — Board Game Sandbox</title>
+<link rel="stylesheet" href="style.css">
+<style>
+  .token-box {
+    font-family: ui-monospace, monospace;
+    word-break: break-all;
+    background: #f6f4ef;
+    border: 1px solid #ddd;
+    border-radius: 6px;
+    padding: .6rem .7rem;
+    margin-top: .6rem;
+  }
+  .token-form { display: flex; gap: .5rem; flex-wrap: wrap; align-items: end; }
+  .token-form input { padding: .35rem .5rem; border: 1px solid #bbb; border-radius: 6px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>🎲 Board Game Sandbox — API token</h1>
+  <p class="hint">Issue an API token for a username. A token lets a program
+     (e.g. the Muse GM connector) act at tables <em>as that username</em> —
+     nothing more. <a href="/">Back to the tables</a></p>
+</header>
+
+<main>
+  <section class="panel-block">
+    <h2>Issue a token</h2>
+    <div class="token-form">
+      <label>Username
+        <input id="username" type="text" placeholder="e.g. Muse" autocomplete="off">
+      </label>
+      <button id="issue">Issue token</button>
+    </div>
+    <p id="message" class="message"></p>
+    <div id="result" hidden>
+      <p><strong>Your token — shown only once.</strong> Copy it now and keep it
+         somewhere safe. It is never stored in plain text and cannot be shown
+         again; issuing a new token for the same username revokes this one.</p>
+      <div class="token-box" id="token"></div>
+    </div>
+    <p class="hint">Issuing a token for a username that already has one
+       replaces it — the old token stops working immediately.</p>
+  </section>
+</main>
+
+<script>
+  const $ = (sel) => document.querySelector(sel);
+  $('#issue').addEventListener('click', async () => {
+    const username = $('#username').value.trim();
+    $('#message').textContent = '';
+    $('#result').hidden = true;
+    if (!username) {
+      $('#message').textContent = 'Enter a username first.';
+      return;
+    }
+    try {
+      const res = await fetch('/api/tokens', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ username }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      $('#token').textContent = data.token;
+      $('#result').hidden = false;
+    } catch (err) {
+      $('#message').textContent = err.message;
+    }
+  });
+</script>
+</body>
+</html>

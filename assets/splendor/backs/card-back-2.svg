@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 54 74" role="img" aria-label="Tier II card back">
+  <rect x="1.5" y="1.5" width="51" height="71" rx="6" fill="#c99612"/>
+  <rect x="6" y="6" width="42" height="62" rx="4" fill="none" stroke="#f7e3ac" stroke-width="1.6"/>
+  <polygon points="27,16 35,25 27,34 19,25" fill="#f2cd63"/>
+  <text x="27" y="56" text-anchor="middle" font-family="Georgia, serif" font-weight="bold" font-size="19" fill="#ffffff">II</text>
+</svg>

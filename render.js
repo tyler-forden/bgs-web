@@ -1,0 +1,635 @@
+// Board Game Sandbox — shared table-UI builders.
+//
+// Every visual piece of the table (pieces, supplies, the board, seats,
+// markers, counters, pending turns, ledger entries) is built HERE, from
+// plain data, so the live table (web/app.js) and the component gallery
+// (web/gallery.html) render the exact same elements with the exact same
+// classes — the gallery can never drift from the real thing, because it
+// IS the real thing, fed fixture data instead of a live table.
+//
+// Interaction is injected through an `env` object of callbacks; every
+// callback is optional and defaults to a no-op, so a read-only page can
+// build display copies without wiring a single event to the server.
+// app.js passes the real handlers (pick-up toggling, drop targets,
+// seat claims, counter changes, GM approve/reject).
+//
+// Pure DOM building only — no fetch, no state of its own.
+
+const NOOP = () => {};
+const DEFAULT_ENV = {
+  isPicked: () => false, // (drag) -> bool: is this piece/supply picked up?
+  togglePick: NOOP, //      (drag): a piece/supply was clicked
+  wireDrop: NOOP, //        (el, onDrop): make el a drop target for drags
+  gridDrop: () => null, //  (comp, idx) -> onDrop(drag, event) | null
+  zoneDrop: () => null, //  (comp, zoneEl) -> onDrop(drag, event) | null
+  supplyDrop: () => null, // (supply) -> onDrop(drag, event) | null
+  claimSeat: NOOP, //       (seat)
+  counterDelta: NOOP, //    (counter, delta)
+  approve: NOOP, //         (pendingEntry)
+  reject: NOOP, //          (pendingEntry)
+  boardTransform: () => null, // (boardId) -> { tx, ty, scale } | null
+  zoomIn: NOOP, //          (boardId)
+  zoomOut: NOOP, //         (boardId)
+  zoomFit: NOOP, //         (boardId) — reset the view to fit the board
+  wireViewport: NOOP, //    (viewportEl, surfaceEl, board) — wheel/pan/pinch
+};
+
+function envWith(env) {
+  return { ...DEFAULT_ENV, ...(env || {}) };
+}
+
+const PALETTE = ['#b3261e', '#1565c0', '#2e7d32', '#6a1b9a', '#e65100', '#00838f', '#4e342e', '#37474f'];
+// A prototype (or a spawned piece, which carries its prototype's fields)
+// may DECLARE its colour in data (`color`). That declaration always wins —
+// it is keyed to the individual prototype, so two pieces sharing a kind
+// can be different colours. Only when nothing is declared do we fall back
+// to the old deterministic hash of kind/label.
+export function pieceColor(piece) {
+  if (piece && typeof piece.color === 'string' && piece.color) return piece.color;
+  const s = String((piece && (piece.kind || piece.label)) || '');
+  let h = 0;
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+  return PALETTE[h % PALETTE.length];
+}
+
+// Card-shaped data: a prototype/piece carrying a `cost` (an array of
+// { gem, count, color, image } pips) and/or a numeric `points`, plus an
+// optional `bonus` ({ gem, color, image }). These fields are DATA the
+// setup declared — the renderer only draws them; nothing here interprets
+// what a cost or a bonus means for any game.
+export function isCardData(x) {
+  return !!x && (x.cost != null || typeof x.points === 'number');
+}
+
+function pipEl(entry) {
+  const pip = document.createElement('span');
+  pip.className = 'pip';
+  pip.title = entry.count > 1 ? `${entry.gem} × ${entry.count}` : String(entry.gem || '');
+  if (entry.image) {
+    const img = document.createElement('img');
+    img.src = entry.image;
+    img.alt = entry.gem || '';
+    img.draggable = false;
+    pip.appendChild(img);
+    const badge = document.createElement('span');
+    badge.className = 'pip-count';
+    badge.textContent = entry.count;
+    pip.appendChild(badge);
+  } else {
+    pip.style.background = entry.color || '#999';
+    pip.textContent = entry.count;
+  }
+  return pip;
+}
+
+// Fill a piece element's inside from its data: a card face when the data
+// is card-shaped, the declared image when there is one, else the label
+// glyph as text (the original rendering).
+export function fillPiece(el, x) {
+  if (isCardData(x)) {
+    el.classList.add('card');
+    const top = document.createElement('div');
+    top.className = 'card-top';
+    const points = document.createElement('span');
+    points.className = 'card-points';
+    points.textContent = typeof x.points === 'number' && x.points > 0 ? String(x.points) : '';
+    top.appendChild(points);
+    if (x.bonus) {
+      if (x.bonus.image) {
+        const img = document.createElement('img');
+        img.className = 'card-bonus';
+        img.src = x.bonus.image;
+        img.alt = x.bonus.gem || '';
+        img.title = x.bonus.gem ? `bonus: ${x.bonus.gem}` : 'bonus';
+        img.draggable = false;
+        top.appendChild(img);
+      } else {
+        const dot = document.createElement('span');
+        dot.className = 'card-bonus-dot';
+        dot.style.background = x.bonus.color || '#999';
+        dot.title = x.bonus.gem ? `bonus: ${x.bonus.gem}` : 'bonus';
+        top.appendChild(dot);
+      }
+    }
+    el.appendChild(top);
+    const name = document.createElement('div');
+    name.className = 'card-name';
+    name.textContent = x.label;
+    el.appendChild(name);
+    if (Array.isArray(x.cost) && x.cost.length) {
+      const cost = document.createElement('div');
+      cost.className = 'card-cost';
+      for (const entry of x.cost) cost.appendChild(pipEl(entry));
+      el.appendChild(cost);
+    }
+    return;
+  }
+  if (x && x.image) {
+    const img = document.createElement('img');
+    img.className = 'piece-img';
+    img.src = x.image;
+    img.alt = x.label || '';
+    img.draggable = false;
+    el.appendChild(img);
+    return;
+  }
+  el.textContent = x ? x.label : '';
+}
+
+// A piece sitting on the table.
+export function pieceEl(piece, env) {
+  const e = envWith(env);
+  const drag = { kind: 'piece', pieceId: piece.id };
+  const el = document.createElement('div');
+  el.className = 'piece' + (e.isPicked(drag) ? ' picked-up' : '');
+  fillPiece(el, piece);
+  el.style.borderColor =
+    isCardData(piece) && piece.bonus && piece.bonus.color ? piece.bonus.color : pieceColor(piece);
+  el.style.color = pieceColor(piece);
+  el.title = piece.id;
+  el.draggable = true;
+  el.addEventListener('dragstart', (ev) => {
+    ev.dataTransfer.setData('text/plain', JSON.stringify(drag));
+    ev.dataTransfer.effectAllowed = 'move';
+  });
+  el.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    e.togglePick(drag);
+  });
+  return el;
+}
+
+// The draggable "template" piece shown in a supply: dragging it onto the
+// table spawns a fresh piece from that supply. For a STACK supply (a deck)
+// the template is the stack's display prototype — its back — drawn as a
+// small card-shaped deck rather than a round token.
+export function supplyPieceEl(supply, env) {
+  const e = envWith(env);
+  const drag = { kind: 'spawn', supplyId: supply.id };
+  const el = document.createElement('div');
+  el.className =
+    'piece' + (Array.isArray(supply.pieces) ? ' deck' : '') + (e.isPicked(drag) ? ' picked-up' : '');
+  fillPiece(el, supply.piece);
+  el.style.borderColor = pieceColor(supply.piece);
+  el.style.color = pieceColor(supply.piece);
+  el.draggable = supply.remaining > 0;
+  el.addEventListener('dragstart', (ev) => {
+    ev.dataTransfer.setData('text/plain', JSON.stringify(drag));
+    ev.dataTransfer.effectAllowed = 'copy';
+  });
+  el.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    e.togglePick(drag);
+  });
+  return el;
+}
+
+// A ghost piece: a pending (unapproved) GM turn's piece, drawn translucent
+// with a dashed outline over the public board. `removed` marks a piece the
+// pending turn takes away; a ghost that isn't the viewer's own gets the
+// GM tint (ghost-other).
+export function ghostPieceEl(ghost, removed = false) {
+  const piece = ghost.piece;
+  const el = document.createElement('div');
+  el.className =
+    'piece ghost' +
+    (removed ? ' ghost-removed' : '') +
+    (ghost.own ? '' : ' ghost-other');
+  fillPiece(el, piece);
+  el.style.borderColor =
+    isCardData(piece) && piece.bonus && piece.bonus.color ? piece.bonus.color : pieceColor(piece);
+  el.style.color = pieceColor(piece);
+  el.title = removed
+    ? ghost.own
+      ? 'Your pending turn removes this piece — waiting for the GM'
+      : `${ghost.actor}'s pending turn removes this piece — waiting for GM approval`
+    : ghost.own
+      ? 'Your pending piece — waiting for the GM'
+      : `${ghost.actor}'s pending piece — waiting for GM approval`;
+  el.draggable = false;
+  return el;
+}
+
+// The banner text shown when ghosts are on the board: { show, text }.
+// Mine (a player looking at their own pending turn) reads differently
+// from the GM's version (someone else's turn awaiting their approval).
+export function ghostLegend(ghostView) {
+  const hasGhosts = ghostView.ghosts.length > 0 || ghostView.removed.length > 0;
+  if (!hasGhosts) return { show: false, text: '' };
+  const mine = [...ghostView.ghosts, ...ghostView.removed].some((g) => g.own);
+  return {
+    show: true,
+    text: mine
+      ? '👻 Faded, dashed pieces are your own pending turn — only you and the GM can see them. They become real pieces if the GM approves your turn.'
+      : '👻 Faded, dashed pieces are a player\'s pending turn waiting for your approval — the other players cannot see them.',
+  };
+}
+
+// A supply row: label with the remaining count, plus the template piece
+// while any remain. Dropping a piece that came from this supply onto the
+// row returns it (env.supplyDrop decides).
+export function supplyRowEl(supply, env) {
+  const e = envWith(env);
+  const row = document.createElement('div');
+  row.className = 'supply';
+  const label = document.createElement('span');
+  label.className = 'supply-label';
+  label.textContent = `${supply.label} — ${supply.remaining} left`;
+  row.appendChild(label);
+  if (supply.remaining > 0) row.appendChild(supplyPieceEl(supply, e));
+  const onDrop = e.supplyDrop(supply);
+  if (onDrop) e.wireDrop(row, onDrop);
+  return row;
+}
+
+// A board component (grid or free zone), title included. `view` supplies
+// the pieces and ghosts to draw:
+//   view.piecesAt(componentId, cell?)  — public pieces
+//   view.ghostsAt(componentId, cell?)  — pending pieces to overlay
+//   view.removedAt(componentId, cell?) — pending removals to overlay
+// (cell omitted = the whole component, for zones.)
+export function gridComponentEl(comp, view, env) {
+  const e = envWith(env);
+  const wrap = document.createElement('div');
+  const title = document.createElement('div');
+  title.className = 'component-title';
+  title.textContent = comp.label;
+  wrap.appendChild(title);
+  const grid = document.createElement('div');
+  grid.className = 'board';
+  grid.style.gridTemplateColumns = `repeat(${comp.cols}, 1fr)`;
+  for (let idx = 0; idx < comp.rows * comp.cols; idx++) {
+    const cell = document.createElement('div');
+    cell.className = 'cell';
+    for (const piece of view.piecesAt(comp.id, idx)) cell.appendChild(pieceEl(piece, e));
+    for (const ghost of view.ghostsAt(comp.id, idx)) cell.appendChild(ghostPieceEl(ghost));
+    for (const ghost of view.removedAt(comp.id, idx)) cell.appendChild(ghostPieceEl(ghost, true));
+    const onDrop = e.gridDrop(comp, idx);
+    if (onDrop) e.wireDrop(cell, onDrop);
+    grid.appendChild(cell);
+  }
+  wrap.appendChild(grid);
+  return wrap;
+}
+
+// ---------------------------------------------------------------------------
+// Tight card zones — on a board, a zone that holds cards should not sprawl
+// across its whole declared slot: the visible frame hugs the cards. The
+// declared `at` rect stays the MAXIMUM the zone may occupy; the frame
+// shrinks to fit the contents and never grows past it.
+//
+// "Holds cards" is generic and data-driven, never game-specific: a zone
+// qualifies when the setup designates it (`holds: 'card'` in the config —
+// how an empty card slot still knows what it is for) or when everything
+// currently in it is card-shaped data (see isCardData). A zone holding
+// anything else, and every zone off a board, renders exactly as before.
+// ---------------------------------------------------------------------------
+
+// Card geometry in px — mirrors .piece.card in style.css.
+export const CARD_W = 86;
+export const CARD_H = 116;
+export const CARD_GAP = 6; // gap between cards at full spread
+export const CARD_PAD = 6; // frame padding inside a tight zone
+export const CARD_MIN_STEP = 14; // narrowest fan step before cards clip
+
+export function isCardZone(comp, items) {
+  if (comp && comp.holds === 'card') return true;
+  return items.length > 0 && items.every((x) => isCardData(x));
+}
+
+// The tight frame for `count` cards within `maxW` px (Infinity = unbounded):
+// one row, cards side by side while they fit; when they don't, the row
+// fans — each card offset by a shrinking step so the whole row stays
+// inside the frame, down to CARD_MIN_STEP (past that, cards clip inside a
+// max-width frame). An empty zone frames exactly one card: the drop
+// target. Height is always one card plus padding.
+export function tightCardLayout(count, maxW) {
+  const n = Math.max(1, count);
+  const limit = Number.isFinite(maxW) && maxW > 0 ? maxW : Infinity;
+  const inner = Math.max(CARD_W, limit - CARD_PAD * 2);
+  let step = CARD_W + CARD_GAP;
+  if (n > 1 && CARD_W + (n - 1) * step > inner) {
+    step = Math.max(CARD_MIN_STEP, Math.floor((inner - CARD_W) / (n - 1)));
+  }
+  const width = Math.min(limit, CARD_PAD * 2 + CARD_W + (n - 1) * step);
+  return { count: n, step, width, height: CARD_PAD * 2 + CARD_H };
+}
+
+export function zoneComponentEl(comp, view, env, opts) {
+  const e = envWith(env);
+  const wrap = document.createElement('div');
+  const title = document.createElement('div');
+  title.className = 'component-title';
+  title.textContent = comp.label;
+  wrap.appendChild(title);
+  const zone = document.createElement('div');
+  zone.className = 'zone';
+  const pieces = view.piecesAt(comp.id);
+  const ghosts = view.ghostsAt(comp.id);
+  const removed = view.removedAt(comp.id);
+  const allItems = [...pieces, ...ghosts.map((g) => g.piece), ...removed.map((g) => g.piece)];
+  if (opts && opts.slot && isCardZone(comp, allItems)) {
+    // Tight card frame (board only): cards line up in one neat row/fan at
+    // card size inside the declared slot, instead of spreading by their
+    // stored fractions across the whole rect. Removed ghosts overlay the
+    // piece they take away; other ghosts extend the row.
+    zone.classList.add('zone-tight');
+    const layout = tightCardLayout(pieces.length + ghosts.length, opts.slot.w);
+    zone.style.width = `${layout.width}px`;
+    zone.style.height = `${layout.height}px`;
+    const place = (el, idx) => {
+      el.style.left = `${CARD_PAD + idx * layout.step}px`;
+      el.style.top = `${CARD_PAD}px`;
+      zone.appendChild(el);
+    };
+    const indexById = new Map(pieces.map((p, i) => [p.id, i]));
+    pieces.forEach((piece, i) => place(pieceEl(piece, e), i));
+    let next = pieces.length;
+    for (const ghost of ghosts) place(ghostPieceEl(ghost), next++);
+    for (const ghost of removed) {
+      place(ghostPieceEl(ghost, true), indexById.has(ghost.piece.id) ? indexById.get(ghost.piece.id) : next++);
+    }
+    const onDrop = e.zoneDrop(comp, zone);
+    if (onDrop) e.wireDrop(zone, onDrop);
+    wrap.appendChild(zone);
+    return wrap;
+  }
+  pieces.forEach((piece, i) => {
+    const el = pieceEl(piece, e);
+    const x = typeof piece.location.x === 'number' ? piece.location.x : 0.08 + (i % 5) * 0.18;
+    const y = typeof piece.location.y === 'number' ? piece.location.y : 0.12 + Math.floor(i / 5) * 0.3;
+    el.style.left = `${Math.min(0.92, x) * 100}%`;
+    el.style.top = `${Math.min(0.8, y) * 100}%`;
+    zone.appendChild(el);
+  });
+  const zoneGhosts = [
+    ...ghosts.map((g) => ({ ghost: g, removed: false })),
+    ...removed.map((g) => ({ ghost: g, removed: true })),
+  ];
+  zoneGhosts.forEach(({ ghost, removed }, i) => {
+    const el = ghostPieceEl(ghost, removed);
+    const loc = ghost.piece.location;
+    const x = typeof loc.x === 'number' ? loc.x : 0.08 + ((pieces.length + i) % 5) * 0.18;
+    const y = typeof loc.y === 'number' ? loc.y : 0.12 + Math.floor((pieces.length + i) / 5) * 0.3;
+    el.style.left = `${Math.min(0.92, x) * 100}%`;
+    el.style.top = `${Math.min(0.8, y) * 100}%`;
+    zone.appendChild(el);
+  });
+  const onDrop = e.zoneDrop(comp, zone);
+  if (onDrop) e.wireDrop(zone, onDrop);
+  wrap.appendChild(zone);
+  return wrap;
+}
+
+// ---------------------------------------------------------------------------
+// Board canvas — a `board` component is a surface other components are
+// PLACED on. Placement is pure config data: a placed component carries
+// `at: { x, y, w, h }` in board units (plus an optional `at.board` naming
+// the board when a setup has more than one). Nothing here interprets the
+// geometry for any game — the board only decides where the existing
+// component elements are drawn, inside a viewport the reader can zoom
+// and pan (the interaction itself is wired through env by app.js).
+// ---------------------------------------------------------------------------
+
+// Pixels per board unit at scale 1.
+export const BOARD_UNIT = 48;
+
+// Is this component placed on this board? Counters never sit on a board
+// (they belong to the side panel), and a component with no usable `at`
+// is unplaced — it renders in the stacked list exactly as before.
+export function placedOnBoard(comp, board) {
+  if (!comp || !board || comp.id === board.id) return false;
+  if (comp.kind === 'board' || comp.kind === 'counter') return false;
+  const at = comp.at;
+  if (!at || typeof at !== 'object') return false;
+  if (at.board != null && at.board !== board.id) return false;
+  return [at.x, at.y, at.w, at.h].every((n) => typeof n === 'number' && Number.isFinite(n));
+}
+
+// The builder for one board-placeable component, by kind. (Boards and
+// counters are never children of a board.) `opts` carries board context
+// (the slot's pixel size) for builders that adapt to their slot.
+export function componentEl(comp, view, env, opts) {
+  if (comp.kind === 'grid') return gridComponentEl(comp, view, env);
+  if (comp.kind === 'zone') return zoneComponentEl(comp, view, env, opts);
+  if (comp.kind === 'supply') return supplyRowEl(comp, env);
+  return null;
+}
+
+// A board surface inside its zoom/pan viewport: the placed components as
+// absolutely-positioned slots over a surface of width×height board units,
+// plus the zoom controls. The transform comes from env.boardTransform
+// (app.js owns the live zoom/pan state and the pointer wiring); with no
+// env the board renders at scale 1, top-left — the gallery's view.
+export function boardComponentEl(board, components, view, env) {
+  const e = envWith(env);
+  const viewport = document.createElement('div');
+  viewport.className = 'board-viewport';
+  viewport.dataset.boardId = board.id;
+
+  const controls = document.createElement('div');
+  controls.className = 'board-controls';
+  const out = document.createElement('button');
+  out.className = 'board-zoom-out';
+  out.textContent = '−';
+  out.title = 'Zoom out';
+  out.addEventListener('click', () => e.zoomOut(board.id));
+  const level = document.createElement('span');
+  level.className = 'board-zoom-level';
+  const fit = document.createElement('button');
+  fit.className = 'board-zoom-fit';
+  fit.textContent = 'Fit';
+  fit.title = 'Fit the whole board in view';
+  fit.addEventListener('click', () => e.zoomFit(board.id));
+  const into = document.createElement('button');
+  into.className = 'board-zoom-in';
+  into.textContent = '+';
+  into.title = 'Zoom in';
+  into.addEventListener('click', () => e.zoomIn(board.id));
+  controls.append(out, level, fit, into);
+  viewport.appendChild(controls);
+
+  const surface = document.createElement('div');
+  surface.className = 'board-surface';
+  surface.style.width = `${board.width * BOARD_UNIT}px`;
+  surface.style.height = `${board.height * BOARD_UNIT}px`;
+  const t = e.boardTransform(board.id);
+  if (t) {
+    surface.style.transform = `translate(${t.tx}px, ${t.ty}px) scale(${t.scale})`;
+    level.textContent = `${Math.round(t.scale * 100)}%`;
+  } else {
+    level.textContent = '100%';
+  }
+  for (const comp of components) {
+    if (!placedOnBoard(comp, board)) continue;
+    // The slot's inner pixel size (the slot element pads by 3px a side) —
+    // the maximum a slot-hugging frame (tight card zones) may occupy.
+    const child = componentEl(comp, view, e, {
+      slot: { w: comp.at.w * BOARD_UNIT - 6, h: comp.at.h * BOARD_UNIT - 6 },
+    });
+    if (!child) continue;
+    const slot = document.createElement('div');
+    slot.className = 'board-slot';
+    slot.dataset.componentId = comp.id;
+    slot.style.left = `${(comp.at.x / board.width) * 100}%`;
+    slot.style.top = `${(comp.at.y / board.height) * 100}%`;
+    slot.style.width = `${(comp.at.w / board.width) * 100}%`;
+    slot.style.height = `${(comp.at.h / board.height) * 100}%`;
+    slot.appendChild(child);
+    surface.appendChild(slot);
+  }
+  viewport.appendChild(surface);
+  e.wireViewport(viewport, surface, board);
+  return viewport;
+}
+
+// The one-line table status: setup, action/turn counts, open turn, turn
+// marker, GM mode, and the viewer's own pending-turn state.
+export function statusText(summary, username) {
+  const open = summary.ledger.openEntry;
+  const turnMarker = summary.markers.current_turn;
+  const myPending = summary.pending.find((p) => p.actor === username && p.status === 'pending');
+  return (
+    `${summary.setupName} · ${summary.ledger.actionCount} actions in ${summary.ledger.entryCount} turns` +
+    (open ? ` · open turn: ${open.actor}` : ' · no open turn') +
+    (turnMarker ? ` · turn marker: ${turnMarker}` : '') +
+    (summary.gmMode ? ` · GM-run table (GM: ${summary.gmUsername})` : '') +
+    (myPending
+      ? myPending.open
+        ? ' · your turn is with you — End turn submits it to the GM'
+        : ' · your turn is waiting for GM approval'
+      : '')
+  );
+}
+
+// A seat row: the seat, who holds it (or "empty"), and the claim button
+// while it is unclaimed.
+export function seatRowEl(seat, env) {
+  const e = envWith(env);
+  const row = document.createElement('div');
+  row.className = 'seat-row';
+  const left = document.createElement('span');
+  left.innerHTML =
+    `<strong>${seat.id}</strong> ${seat.label} — ` +
+    (seat.username ? seat.username : '<em>empty</em>');
+  row.appendChild(left);
+  if (!seat.username) {
+    const btn = document.createElement('button');
+    btn.textContent = `Claim seat ${seat.id}`;
+    btn.addEventListener('click', () => e.claimSeat(seat));
+    row.appendChild(btn);
+  }
+  return row;
+}
+
+// The markers block as an HTML string (the panel sets it via innerHTML):
+// one row per marker, or the "No markers set" placeholder.
+export function markerRowsHtml(markers) {
+  const markerKeys = Object.keys(markers);
+  return markerKeys.length
+    ? markerKeys
+        .map((k) => `<div class="marker-row"><span>${k}</span><strong>${JSON.stringify(markers[k])}</strong></div>`)
+        .join('')
+    : '<div class="marker-row"><em>No markers set</em></div>';
+}
+
+// A resource counter row: label, − button, value, + button.
+export function counterRowEl(counter, env) {
+  const e = envWith(env);
+  const row = document.createElement('div');
+  row.className = 'counter-row';
+  const label = document.createElement('span');
+  label.textContent = counter.label;
+  const minus = document.createElement('button');
+  minus.textContent = '−';
+  minus.addEventListener('click', () => e.counterDelta(counter, -1));
+  const value = document.createElement('strong');
+  value.textContent = counter.value;
+  const plus = document.createElement('button');
+  plus.textContent = '+';
+  plus.addEventListener('click', () => e.counterDelta(counter, 1));
+  row.append(label, minus, value, plus);
+  return row;
+}
+
+// The GM panel's first line: who the GM is, from the viewer's side.
+export function gmInfoText(summary, username) {
+  return username === summary.gmUsername
+    ? 'You are the GM of this table.'
+    : `GM: ${summary.gmUsername} — your turns wait for the GM's approval before other players see them.`;
+}
+
+// One pending (or rejected) turn in the GM panel: whose turn, its state,
+// its movements, the GM's rejection reason when rejected, and — for the
+// GM only — the Approve / Reject buttons on a turn still waiting.
+export function pendingEntryEl(p, iAmGm, env) {
+  const e = envWith(env);
+  const block = document.createElement('div');
+  block.className = 'entry pending-entry' + (p.status === 'rejected' ? ' rejected' : '');
+  const head = document.createElement('div');
+  head.className = 'entry-head';
+  head.textContent =
+    `${p.actor}'s turn — ` +
+    (p.status === 'rejected'
+      ? 'rejected by the GM'
+      : p.open
+        ? 'being written…'
+        : 'waiting for GM approval');
+  block.appendChild(head);
+  const ul = document.createElement('ul');
+  ul.className = 'log';
+  for (const a of p.actions) {
+    const li = document.createElement('li');
+    if (a.type === 'annotation') li.className = 'annotation';
+    li.textContent = a.text || a.type;
+    ul.appendChild(li);
+  }
+  block.appendChild(ul);
+  if (p.status === 'rejected' && p.rejection) {
+    const note = document.createElement('div');
+    note.className = 'rejection-note';
+    note.textContent = `GM: ${p.rejection.text}`;
+    block.appendChild(note);
+  }
+  if (iAmGm && p.status === 'pending') {
+    const row = document.createElement('div');
+    row.className = 'actions';
+    const approveBtn = document.createElement('button');
+    approveBtn.textContent = 'Approve';
+    approveBtn.addEventListener('click', () => e.approve(p));
+    const rejectBtn = document.createElement('button');
+    rejectBtn.textContent = 'Reject';
+    rejectBtn.addEventListener('click', () => e.reject(p));
+    row.append(approveBtn, rejectBtn);
+    block.appendChild(row);
+  }
+  return block;
+}
+
+// One ledger entry: a turn's header (turn number, player, GM-approved
+// stamp, action count — or "Table admin" for seat-claim entries) and its
+// actions, annotations in italic purple.
+export function ledgerEntryEl(entry) {
+  const block = document.createElement('div');
+  block.className = 'entry' + (entry.open ? ' open' : '') + (entry.admin ? ' admin' : '');
+  const head = document.createElement('div');
+  head.className = 'entry-head';
+  head.textContent = entry.admin
+    ? `Table admin — ${entry.actor}`
+    : `Turn ${entry.seq + 1} — ${entry.actor}` +
+      (entry.open ? ' · open' : '') +
+      (entry.approvedFrom ? ' · GM-approved' : '') +
+      ` · ${entry.actions.length} action${entry.actions.length === 1 ? '' : 's'}`;
+  block.appendChild(head);
+  const ul = document.createElement('ul');
+  ul.className = 'log';
+  for (const a of entry.actions) {
+    const li = document.createElement('li');
+    if (a.type === 'annotation') li.className = 'annotation';
+    li.innerHTML = `<span class="seq">#${a.seq}</span>`;
+    li.appendChild(document.createTextNode(a.text || a.type));
+    ul.appendChild(li);
+  }
+  block.appendChild(ul);
+  return block;
+}

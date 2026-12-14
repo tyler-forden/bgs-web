@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" role="img" aria-label="Sapphire">
+  <circle cx="24" cy="24" r="20" fill="#2569c4"/>
+  <circle cx="24" cy="26" r="15.5" fill="#1a4f96"/>
+  <circle cx="24" cy="24" r="11" fill="#2f74cc"/>
+  <ellipse cx="16.5" cy="14.5" rx="7" ry="4.2" fill="#a9cdf7" opacity=".85" transform="rotate(-28 16.5 14.5)"/>
+  <circle cx="24" cy="24" r="20" fill="none" stroke="#113a6e" stroke-width="2.5"/>
+</svg>

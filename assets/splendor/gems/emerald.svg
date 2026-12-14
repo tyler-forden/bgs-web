@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" role="img" aria-label="Emerald">
+  <polygon points="24,3 41,14 41,34 24,45 7,34 7,14" fill="#1da362"/>
+  <polygon points="24,3 41,14 24,24 7,14" fill="#3cc47e"/>
+  <polygon points="24,24 41,14 41,34 24,45" fill="#127249"/>
+  <polygon points="24,24 7,14 7,34 24,45" fill="#178754"/>
+  <polygon points="24,11 33,16.5 24,29 15,16.5" fill="#6fe3a5" opacity=".55"/>
+  <polygon points="24,3 41,14 41,34 24,45 7,34 7,14" fill="none" stroke="#0b5732" stroke-width="2.5" stroke-linejoin="round"/>
+</svg>

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 54 74" role="img" aria-label="Noble tile back">
+  <rect x="1.5" y="1.5" width="51" height="71" rx="6" fill="#4a2d6e"/>
+  <rect x="6" y="6" width="42" height="62" rx="4" fill="none" stroke="#d9c2f2" stroke-width="1.6"/>
+  <polygon points="14,32 18,20 24,27 27,17 30,27 36,20 40,32" fill="#e9ba3d"/>
+  <rect x="14" y="34" width="26" height="4.5" rx="2" fill="#e9ba3d"/>
+  <circle cx="27" cy="52" r="3.2" fill="#d9c2f2"/>
+</svg>

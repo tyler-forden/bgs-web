@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Component gallery — Board Game Sandbox</title>
+<link rel="stylesheet" href="style.css">
+<style>
+  /* Gallery-only scaffolding: the section frames and name labels.
+     The components inside are the app's own, styled by style.css. */
+  .gallery-item { margin: 0 0 1.8rem; }
+  .gallery-item h3 { margin: 0 0 .15rem; font-size: 1.05rem; }
+  .gallery-note { color: #666; font-size: .88rem; margin: 0 0 .5rem; max-width: 34rem; }
+  .gallery-single { width: 96px; height: 96px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>🎲 Board Game Sandbox — component gallery</h1>
+  <p class="hint">Every piece of the table's interface, in its named states.
+     These are the real components, drawn by the same code as the live table —
+     so when something looks wrong, name the component here and it can be found
+     and fixed. The examples are inert: nothing here touches a real table.
+     <a href="/">Back to the tables</a></p>
+</header>
+
+<div id="gallery"></div>
+
+<script type="module" src="gallery.js"></script>
+</body>
+</html>

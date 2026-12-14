@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Board Game Sandbox</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>🎲 Board Game Sandbox</h1>
+  <div class="table-bar">
+    <label>Username
+      <input id="username" type="text" placeholder="e.g. tyler" autocomplete="off">
+    </label>
+    <label>Setup
+      <select id="setup-picker"></select>
+    </label>
+    <button id="create-table">New table</button>
+    <span class="join">
+      <input id="join-id" type="text" placeholder="table id (e.g. t-abc123)" autocomplete="off">
+      <button id="join-table">Join table</button>
+    </span>
+    <span id="table-id-label" class="table-id"></span>
+  </div>
+  <div class="gm-create">
+    <label><input id="gm-checkbox" type="checkbox"> GM-run table</label>
+    <div id="gm-fields" hidden>
+      <label>GM username
+        <input id="gm-username" type="text" placeholder="e.g. Muse" autocomplete="off">
+      </label>
+      <label class="brief-label">Game brief — which game, the rules that matter, house rules, what the GM is responsible for
+        <textarea id="gm-brief" rows="4" placeholder="The selected setup's default brief appears here — edit it for this table if you like."></textarea>
+      </label>
+    </div>
+  </div>
+  <p class="hint">A generic table: anyone can move anything — the ledger records who did it,
+     and the GM (human or AI) interprets what the movements mean for the game being played.
+     Two windows = two players; usernames are unique per table — no accounts, no passwords.
+     <a href="/gallery.html">Component gallery</a></p>
+</header>
+
+<main id="table-area" hidden>
+  <section class="board-column">
+    <div id="supplies"></div>
+    <div id="ghost-legend" class="ghost-legend" hidden></div>
+    <div id="components"></div>
+  </section>
+
+  <aside class="side-panel">
+    <div class="panel-block">
+      <h2>Table</h2>
+      <div id="status"></div>
+      <div id="seats"></div>
+      <div id="markers"></div>
+      <div class="actions">
+        <button id="pass-turn">Pass turn</button>
+        <button id="end-turn">End turn</button>
+        <button id="undo-turn">Undo last turn</button>
+      </div>
+      <p id="message" class="message"></p>
+    </div>
+    <div class="panel-block" id="gm-block" hidden>
+      <h2>Game master</h2>
+      <div id="gm-info"></div>
+      <div id="gm-brief-view" class="brief-view"></div>
+      <div id="pending-list"></div>
+      <div id="pass-play" class="pass-play" hidden>
+        <label>Pass play to
+          <select id="pass-target"></select>
+        </label>
+        <button id="pass-play-btn">Pass play</button>
+      </div>
+    </div>
+    <div class="panel-block" id="counters-block" hidden>
+      <h2>Counters</h2>
+      <div id="counters"></div>
+    </div>
+    <div class="panel-block">
+      <h2>Annotate</h2>
+      <div class="annotate-row">
+        <input id="annotation-text" type="text" placeholder="Ruling or note for the ledger…" autocomplete="off">
+        <button id="add-annotation">Add</button>
+      </div>
+    </div>
+    <div class="panel-block">
+      <h2>Ledger</h2>
+      <div id="ledger" class="ledger"></div>
+    </div>
+  </aside>
+</main>
+
+<p id="no-table" class="hint">Create a table or join one with its id to begin.</p>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

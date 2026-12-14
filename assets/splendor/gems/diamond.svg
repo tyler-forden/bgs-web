@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" role="img" aria-label="Diamond">
+  <polygon points="13,6 35,6 44,19 24,43 4,19" fill="#eef4f8"/>
+  <polygon points="13,6 19,19 24,43 4,19" fill="#d9e7f0"/>
+  <polygon points="35,6 29,19 24,43 44,19" fill="#c3d6e4"/>
+  <polygon points="13,6 35,6 29,19 19,19" fill="#ffffff"/>
+  <polygon points="19,19 29,19 24,43" fill="#e3eef5"/>
+  <polygon points="13,6 35,6 44,19 24,43 4,19" fill="none" stroke="#7d94a8" stroke-width="2.5" stroke-linejoin="round"/>
+  <polyline points="4,19 44,19" fill="none" stroke="#7d94a8" stroke-width="1.6"/>
+</svg>
