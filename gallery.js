@@ -8,10 +8,16 @@
 // real table's state, and styled by the app's own style.css. If a
 // component changes in the app, it changes here too.
 //
+// The page is tabbed: one tab for the generic components, and one per
+// bundled game showing that game in a few states — fresh, mid-game,
+// late/finished — with the board states rendered from fixtures that
+// mirror the real setups' components and placements.
+//
 // The fixtures are inert: no server calls, no table is touched, and the
 // buttons do nothing.
 
 import { computeGhosts } from './ghost.js';
+import { createRuntime, appendAction, summarize } from './engine.js';
 import {
   pieceEl,
   supplyRowEl,
@@ -139,7 +145,39 @@ const gmSummary = {
 // inside the frames comes from render.js.
 // ---------------------------------------------------------------------------
 
-function section(name, note, build) {
+// Tabs: one for the generic components, one per bundled game. Each tab
+// is a panel inside #gallery; the nav in #gallery-tabs switches which
+// panel is visible. Sections file themselves under a tab as they build.
+const TABS = [
+  { id: 'components', label: 'Components' },
+  { id: 'tic-tac-toe', label: 'Tic-tac-toe' },
+  { id: 'splendor', label: 'Splendor' },
+  { id: 'ninety-nine', label: 'Ninety-nine' },
+];
+const tabPanels = {};
+const tabButtons = {};
+function showTab(id) {
+  for (const tab of TABS) {
+    tabPanels[tab.id].hidden = tab.id !== id;
+    tabButtons[tab.id].classList.toggle('active', tab.id === id);
+  }
+}
+for (const tab of TABS) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.textContent = tab.label;
+  btn.addEventListener('click', () => showTab(tab.id));
+  $('#gallery-tabs').appendChild(btn);
+  tabButtons[tab.id] = btn;
+  const panelEl = document.createElement('div');
+  panelEl.id = `tab-${tab.id}`;
+  panelEl.className = 'gallery-panel';
+  $('#gallery').appendChild(panelEl);
+  tabPanels[tab.id] = panelEl;
+}
+showTab('components');
+
+function section(tab, name, note, build) {
   const sec = document.createElement('section');
   sec.className = 'gallery-item';
   const h = document.createElement('h3');
@@ -149,7 +187,7 @@ function section(name, note, build) {
   p.textContent = note;
   sec.append(h, p);
   build(sec);
-  $('#gallery').appendChild(sec);
+  tabPanels[tab].appendChild(sec);
 }
 
 function panel(title) {
@@ -209,22 +247,22 @@ const EMPTY_VIEW = makeView({}, [], '');
 // The components, in the order they appear on a table.
 // ---------------------------------------------------------------------------
 
-section('Board grid — empty', 'The board before anyone has played.', (sec) => {
+section('components', 'Board grid — empty', 'The board before anyone has played.', (sec) => {
   sec.appendChild(gridComponentEl(board, EMPTY_VIEW));
 });
 
-section('Board grid — with pieces', 'Pieces that have been played and approved sit solid on the board.', (sec) => {
+section('components', 'Board grid — with pieces', 'Pieces that have been played and approved sit solid on the board.', (sec) => {
   sec.appendChild(gridComponentEl(board, makeView(playedPieces, [], 'Tyler')));
 });
 
-section('Piece — cross', "One player's piece: the round token that sits on the board.", (sec) => {
+section('components', 'Piece — cross', "One player's piece: the round token that sits on the board.", (sec) => {
   const cell = document.createElement('div');
   cell.className = 'cell gallery-single';
   cell.appendChild(pieceEl(crossCentre));
   sec.appendChild(cell);
 });
 
-section('Piece — nought', "The other player's piece.", (sec) => {
+section('components', 'Piece — nought', "The other player's piece.", (sec) => {
   const cell = document.createElement('div');
   cell.className = 'cell gallery-single';
   cell.appendChild(pieceEl(noughtCorner));
@@ -281,38 +319,38 @@ function stage(...els) {
   return d;
 }
 
-section('Piece — image (gem token)', 'A piece whose prototype declares an image: the token draws the hosted gem icon instead of a glyph.', (sec) => {
+section('components', 'Piece — image (gem token)', 'A piece whose prototype declares an image: the token draws the hosted gem icon instead of a glyph.', (sec) => {
   const cell = document.createElement('div');
   cell.className = 'cell gallery-single';
   cell.appendChild(pieceEl(emeraldToken));
   sec.appendChild(cell);
 });
 
-section('Pieces — declared colour per prototype', 'Two pieces of the SAME kind ("gem") declaring different colours in their data. Each renders its own colour — colours are keyed to the prototype, never hashed from the kind.', (sec) => {
+section('components', 'Pieces — declared colour per prototype', 'Two pieces of the SAME kind ("gem") declaring different colours in their data. Each renders its own colour — colours are keyed to the prototype, never hashed from the kind.', (sec) => {
   sec.appendChild(stage(pieceEl(rubyGlyph), pieceEl(sapphireGlyph)));
 });
 
-section('Card — development card', 'A card-shaped piece: prestige points top-left, the bonus gem top-right, and the cost as gem pips along the bottom. All of it is data the setup declared — drawn, not interpreted.', (sec) => {
+section('components', 'Card — development card', 'A card-shaped piece: prestige points top-left, the bonus gem top-right, and the cost as gem pips along the bottom. All of it is data the setup declared — drawn, not interpreted.', (sec) => {
   sec.appendChild(stage(pieceEl(devCard)));
 });
 
-section('Tile — noble', "A noble tile: 3 prestige, and the pips are the card bonuses it requires. Same card rendering, no bonus of its own.", (sec) => {
+section('components', 'Tile — noble', "A noble tile: 3 prestige, and the pips are the card bonuses it requires. Same card rendering, no bonus of its own.", (sec) => {
   sec.appendChild(stage(pieceEl(nobleTile)));
 });
 
-section('Ghost piece — yours, waiting for the GM', 'Faded and dashed: your piece, placed but not approved yet. Only you and the GM can see it — here it is the cross in the bottom-right cell.', (sec) => {
+section('components', 'Ghost piece — yours, waiting for the GM', 'Faded and dashed: your piece, placed but not approved yet. Only you and the GM can see it — here it is the cross in the bottom-right cell.', (sec) => {
   sec.appendChild(gridComponentEl(board, makeView(playedPieces, [tylerTurn], 'Tyler')));
 });
 
-section("Ghost piece — the GM's view", "The same pending piece as the GM sees it: purple tint, still faded and dashed.", (sec) => {
+section('components', "Ghost piece — the GM's view", "The same pending piece as the GM sees it: purple tint, still faded and dashed.", (sec) => {
   sec.appendChild(gridComponentEl(board, makeView(playedPieces, [tylerTurn], 'Muse')));
 });
 
-section('Ghost piece — a piece being taken away', 'Struck through with a dotted outline: a pending turn that removes this piece (the corner nought).', (sec) => {
+section('components', 'Ghost piece — a piece being taken away', 'Struck through with a dotted outline: a pending turn that removes this piece (the corner nought).', (sec) => {
   sec.appendChild(gridComponentEl(board, makeView(playedPieces, [tylerRemoval], 'Tyler')));
 });
 
-section('Waiting-for-GM banner — your view', 'The banner that appears over the board while your own turn waits for approval.', (sec) => {
+section('components', 'Waiting-for-GM banner — your view', 'The banner that appears over the board while your own turn waits for approval.', (sec) => {
   const view = makeView(playedPieces, [tylerTurn], 'Tyler');
   const legend = ghostLegend(view.ghostView);
   const d = document.createElement('div');
@@ -321,7 +359,7 @@ section('Waiting-for-GM banner — your view', 'The banner that appears over the
   sec.appendChild(d);
 });
 
-section("Waiting-for-GM banner — the GM's view", 'The same banner as the GM sees it, when a player\'s turn is waiting on them.', (sec) => {
+section('components', "Waiting-for-GM banner — the GM's view", 'The same banner as the GM sees it, when a player\'s turn is waiting on them.', (sec) => {
   const view = makeView(playedPieces, [tylerTurn], 'Muse');
   const legend = ghostLegend(view.ghostView);
   const d = document.createElement('div');
@@ -330,7 +368,7 @@ section("Waiting-for-GM banner — the GM's view", 'The same banner as the GM se
   sec.appendChild(d);
 });
 
-section('Free zone', 'A board area with no cells: pieces sit wherever they are put.', (sec) => {
+section('components', 'Free zone', 'A board area with no cells: pieces sit wherever they are put.', (sec) => {
   const zonePieces = {
     p9: {
       id: 'p9', label: '✕', kind: 'cross', fromSupply: 'x-supply',
@@ -340,19 +378,19 @@ section('Free zone', 'A board area with no cells: pieces sit wherever they are p
   sec.appendChild(zoneComponentEl(field, makeView(zonePieces, [], 'Tyler')));
 });
 
-section('Supply — pieces left', 'Where new pieces come from. The number is how many are left to take.', (sec) => {
+section('components', 'Supply — pieces left', 'Where new pieces come from. The number is how many are left to take.', (sec) => {
   sec.appendChild(supplyRowEl(crossSupply));
 });
 
-section('Supply — empty', 'Nothing left to take: the row offers no piece.', (sec) => {
+section('components', 'Supply — empty', 'Nothing left to take: the row offers no piece.', (sec) => {
   sec.appendChild(supplyRowEl(emptySupply));
 });
 
-section('Supply — a deck (stack supply)', "A stack supply holds distinct prototypes (a shuffled deck). Its template is the stack's display prototype — the card back — and each spawn deals the top prototype.", (sec) => {
+section('components', 'Supply — a deck (stack supply)', "A stack supply holds distinct prototypes (a shuffled deck). Its template is the stack's display prototype — the card back — and each spawn deals the top prototype.", (sec) => {
   sec.appendChild(supplyRowEl(deckSupply));
 });
 
-section('Status line', "The one-line summary at the top of the side panel — here, a table where your turn is waiting for GM approval.", (sec) => {
+section('components', 'Status line', "The one-line summary at the top of the side panel — here, a table where your turn is waiting for GM approval.", (sec) => {
   const p = panel('Table');
   const d = document.createElement('div');
   d.id = 'status';
@@ -361,7 +399,7 @@ section('Status line', "The one-line summary at the top of the side panel — he
   sec.appendChild(p);
 });
 
-section('Turn marker', 'Whose go it is, held as a marker on the table. On a GM table only the GM moves it on.', (sec) => {
+section('components', 'Turn marker', 'Whose go it is, held as a marker on the table. On a GM table only the GM moves it on.', (sec) => {
   const p = panel('Table');
   const d = document.createElement('div');
   d.innerHTML = markerRowsHtml({ current_turn: 'Tyler' });
@@ -369,41 +407,41 @@ section('Turn marker', 'Whose go it is, held as a marker on the table. On a GM t
   sec.appendChild(p);
 });
 
-section('Seat — empty', 'A seat nobody has taken yet, with its Claim button.', (sec) => {
+section('components', 'Seat — empty', 'A seat nobody has taken yet, with its Claim button.', (sec) => {
   const p = panel('Table');
   p.appendChild(seatRowEl({ id: 'X', label: 'Crosses', username: null }));
   sec.appendChild(p);
 });
 
-section('Seat — taken', 'A seat with its player in it.', (sec) => {
+section('components', 'Seat — taken', 'A seat with its player in it.', (sec) => {
   const p = panel('Table');
   p.appendChild(seatRowEl({ id: 'O', label: 'Noughts', username: 'Janelle' }));
   sec.appendChild(p);
 });
 
-section('Counter', 'A resource tracker (this one is Gold). Plus and minus change the number, and every change is recorded.', (sec) => {
+section('components', 'Counter', 'A resource tracker (this one is Gold). Plus and minus change the number, and every change is recorded.', (sec) => {
   const p = panel('Counters');
   p.appendChild(counterRowEl(goldCounter));
   sec.appendChild(p);
 });
 
-section("Pending turn — the player's view", 'A submitted turn waiting on the GM, as the player who sent it sees it: no buttons.', (sec) => {
+section('components', "Pending turn — the player's view", 'A submitted turn waiting on the GM, as the player who sent it sees it: no buttons.', (sec) => {
   sec.appendChild(gmPanel('Tyler', [tylerTurn]));
 });
 
-section("Pending turn — the GM's view", 'The same turn as the GM sees it, with Approve and Reject buttons.', (sec) => {
+section('components', "Pending turn — the GM's view", 'The same turn as the GM sees it, with Approve and Reject buttons.', (sec) => {
   sec.appendChild(gmPanel('Muse', [tylerTurn]));
 });
 
-section('Pending turn — still being written', "A turn a player has started but not submitted yet, as the GM sees it in the panel.", (sec) => {
+section('components', 'Pending turn — still being written', "A turn a player has started but not submitted yet, as the GM sees it in the panel.", (sec) => {
   sec.appendChild(gmPanel('Muse', [janelleDraft]));
 });
 
-section('Rejected turn — sent back with a reason', "A turn the GM refused. The pink note under it is the GM's reason, which the player sees.", (sec) => {
+section('components', 'Rejected turn — sent back with a reason', "A turn the GM refused. The pink note under it is the GM's reason, which the player sees.", (sec) => {
   sec.appendChild(gmPanel('Tyler', [rejectedTurn]));
 });
 
-section("Ledger entry — a player's turn", "One finished turn in the table's history, with what was done in it.", (sec) => {
+section('components', "Ledger entry — a player's turn", "One finished turn in the table's history, with what was done in it.", (sec) => {
   sec.appendChild(ledgerPanel({
     seq: 1, actor: 'Janelle', open: false, admin: false,
     actions: [
@@ -412,7 +450,7 @@ section("Ledger entry — a player's turn", "One finished turn in the table's hi
   }));
 });
 
-section('Ledger entry — GM-approved turn', "A turn the GM approved into the history — note the “GM-approved” stamp in the header.", (sec) => {
+section('components', 'Ledger entry — GM-approved turn', "A turn the GM approved into the history — note the “GM-approved” stamp in the header.", (sec) => {
   sec.appendChild(ledgerPanel({
     seq: 2, actor: 'Tyler', open: false, admin: false, approvedFrom: 'pending-1',
     actions: [
@@ -421,7 +459,7 @@ section('Ledger entry — GM-approved turn', "A turn the GM approved into the hi
   }));
 });
 
-section('Annotation — a note in the ledger', 'A written note recorded in the history (here, a GM ruling and the pass of play), shown in italic purple.', (sec) => {
+section('components', 'Annotation — a note in the ledger', 'A written note recorded in the history (here, a GM ruling and the pass of play), shown in italic purple.', (sec) => {
   sec.appendChild(ledgerPanel({
     seq: 3, actor: 'Muse', open: false, admin: false,
     actions: [
@@ -431,7 +469,7 @@ section('Annotation — a note in the ledger', 'A written note recorded in the h
   }));
 });
 
-section('Ledger entry — table admin', 'Housekeeping entries, like claiming a seat, sit in the history apart from turns.', (sec) => {
+section('components', 'Ledger entry — table admin', 'Housekeeping entries, like claiming a seat, sit in the history apart from turns.', (sec) => {
   sec.appendChild(ledgerPanel({
     seq: 0, actor: 'Tyler', open: false, admin: true,
     actions: [
@@ -462,11 +500,11 @@ const canvasPieces = {
   c1: { ...devCard, location: { component: 'g-slot', x: 0.28, y: 0.1 } },
 };
 
-section('Board canvas — components placed on a board', 'A board surface with drop zones across it: zones and supplies sit in the slots the setup declared (their `at`), inside a viewport you can zoom and pan. Card zones frame themselves tight around their cards — the nobles zone and the face-up slot below are exactly as big as the tiles in them, not as big as their slots. The counters never come onto the board — they stay in the side panel.', (sec) => {
+section('components', 'Board canvas — components placed on a board', 'A board surface with drop zones across it: zones and supplies sit in the slots the setup declared (their `at`), inside a viewport you can zoom and pan. Card zones frame themselves tight around their cards — the nobles zone and the face-up slot below are exactly as big as the tiles in them, not as big as their slots. The counters never come onto the board — they stay in the side panel.', (sec) => {
   sec.appendChild(boardComponentEl(canvasBoard, canvasComps, makeView(canvasPieces, [], 'Tyler')));
 });
 
-section('Board canvas — tight card zones', 'A card zone on a board hugs its contents: an empty slot (left) is a single card-sized outline — the drop target — and a zone accumulating cards (right) frames the row it holds, fanning the cards closer together rather than sprawling when the row would outgrow its declared maximum width.', (sec) => {
+section('components', 'Board canvas — tight card zones', 'A card zone on a board hugs its contents: an empty slot (left) is a single card-sized outline — the drop target — and a zone accumulating cards (right) frames the row it holds, fanning the cards closer together rather than sprawling when the row would outgrow its declared maximum width.', (sec) => {
   const tightBoard = { kind: 'board', id: 'canvas-tight', label: 'Canvas', width: 14, height: 4 };
   const emptyCardSlot = { kind: 'zone', id: 'g-empty-slot', label: 'Tier I — slot 2', holds: 'card', at: { x: 0, y: 0, w: 2.5, h: 3.5 } };
   const fanZone = { kind: 'zone', id: 'g-fan', label: 'Player 1 — bought cards', holds: 'card', at: { x: 3, y: 0, w: 10.5, h: 3.5 } };
@@ -481,7 +519,7 @@ section('Board canvas — tight card zones', 'A card zone on a board hugs its co
     makeView(fanCards, [], 'Tyler')));
 });
 
-section('Board canvas — a card in a board zone, with a ghost', "The face-up slot holds a real card; the faded card beside it is a pending GM turn's ghost, drawn on the board exactly as elsewhere — here, Tyler has drawn a card into the slot and it waits for the GM.", (sec) => {
+section('components', 'Board canvas — a card in a board zone, with a ghost', "The face-up slot holds a real card; the faded card beside it is a pending GM turn's ghost, drawn on the board exactly as elsewhere — here, Tyler has drawn a card into the slot and it waits for the GM.", (sec) => {
   const drawTurn = {
     id: 'pending-9', actor: 'Tyler', status: 'pending', open: false,
     prevState: {
@@ -498,4 +536,467 @@ section('Board canvas — a card in a board zone, with a ghost', "The face-up sl
     ],
   };
   sec.appendChild(boardComponentEl(canvasBoard, canvasComps, makeView(canvasPieces, [drawTurn], 'Tyler')));
+});
+
+section('components', 'Board canvas — a player gem pool', 'Splendor held gems are physical tokens, not counters: a player takes them from the bank into their pool zone on the board. Tokens carry no placed position of their own, so the renderer arranges them in a neat grid inside the zone — rows wrapping within it — while pieces dealt to a spot (the nobles and cards above) keep the exact position they were given.', (sec) => {
+  const poolBoard = { kind: 'board', id: 'canvas-pool', label: 'Canvas', width: 10, height: 4 };
+  const poolZone = { kind: 'zone', id: 'g-pool', label: 'Player 1 — gem pool', at: { x: 0, y: 0, w: 7.5, h: 3.5 } };
+  const poolBank = { ...canvasGems, at: { x: 8, y: 0, w: 2, h: 3.5 } };
+  const GEM_PROTOS = [
+    ['emerald', 'Emerald', '#1a9e54'], ['sapphire', 'Sapphire', '#2569c4'],
+    ['ruby', 'Ruby', '#cf2e35'], ['diamond', 'Diamond', '#7d94a8'],
+    ['onyx', 'Onyx', '#2b2b30'], ['gold', 'Gold', '#d9a41c'],
+  ];
+  const poolPieces = {};
+  ['emerald', 'emerald', 'sapphire', 'ruby', 'ruby', 'diamond', 'onyx', 'gold'].forEach((key, i) => {
+    const [, label, color] = GEM_PROTOS.find(([k]) => k === key);
+    poolPieces[`gp${i}`] = {
+      id: `gp${i}`, label, kind: 'gem', color,
+      image: `/assets/splendor/gems/${key}.svg`, fromSupply: `gem-${key}`,
+      location: { component: 'g-pool' },
+    };
+  });
+  sec.appendChild(boardComponentEl(poolBoard, [poolBoard, poolZone, poolBank],
+    makeView(poolPieces, [], 'Tyler')));
+});
+
+// ---------------------------------------------------------------------------
+// Tic-tac-toe tab — the bundled game in three states. The fixtures mirror
+// setups/tic-tac-toe.json: the 3×3 grid 'board', x-supply / o-supply of
+// five each, seats X "Crosses" and O "Noughts".
+// ---------------------------------------------------------------------------
+
+const tttSeats = [
+  { id: 'X', label: 'Crosses', username: 'Tyler' },
+  { id: 'O', label: 'Noughts', username: 'Janelle' },
+];
+function tttPiece(id, kind, label, supplyId, cell) {
+  return { id, label, kind, fromSupply: supplyId, location: { component: 'board', cell } };
+}
+
+section('tic-tac-toe', 'Fresh table — empty board', 'A new tic-tac-toe table: empty grid, both supplies full, seats waiting to be claimed.', (sec) => {
+  sec.appendChild(gridComponentEl(board, EMPTY_VIEW));
+  const p = panel('Table');
+  p.appendChild(supplyRowEl({ ...crossSupply, remaining: 5 }));
+  p.appendChild(supplyRowEl({ ...noughtSupply, remaining: 5 }));
+  p.appendChild(seatRowEl({ id: 'X', label: 'Crosses', username: null }));
+  p.appendChild(seatRowEl({ id: 'O', label: 'Noughts', username: null }));
+  sec.appendChild(p);
+});
+
+section('tic-tac-toe', 'Mid-game', 'Four moves in: Tyler holds the centre and a corner, Janelle the other two corners. Three pieces left in each supply, and the turn marker is with Tyler.', (sec) => {
+  const pieces = {
+    m1: tttPiece('m1', 'cross', '✕', 'x-supply', 4),
+    m2: tttPiece('m2', 'cross', '✕', 'x-supply', 0),
+    m3: tttPiece('m3', 'nought', '○', 'o-supply', 8),
+    m4: tttPiece('m4', 'nought', '○', 'o-supply', 2),
+  };
+  sec.appendChild(gridComponentEl(board, makeView(pieces, [], 'Tyler')));
+  const p = panel('Table');
+  const status = document.createElement('div');
+  status.textContent = statusText({
+    setupName: 'Tic-Tac-Toe', gmMode: false, gmUsername: null,
+    markers: { current_turn: 'Tyler' }, pending: [],
+    ledger: { entryCount: 4, actionCount: 4, openEntry: null },
+  }, 'Tyler');
+  p.appendChild(status);
+  const markers = document.createElement('div');
+  markers.innerHTML = markerRowsHtml({ current_turn: 'Tyler' });
+  p.appendChild(markers);
+  for (const seat of tttSeats) p.appendChild(seatRowEl(seat));
+  p.appendChild(supplyRowEl({ ...crossSupply, remaining: 3 }));
+  p.appendChild(supplyRowEl({ ...noughtSupply, remaining: 3 }));
+  sec.appendChild(p);
+});
+
+section('tic-tac-toe', 'Finished game', 'Tyler takes the top row — three in a row. The board is full of the story, and the ledger entry underneath is how the GM recorded the end of the game.', (sec) => {
+  const pieces = {
+    f1: tttPiece('f1', 'cross', '✕', 'x-supply', 0),
+    f2: tttPiece('f2', 'cross', '✕', 'x-supply', 1),
+    f3: tttPiece('f3', 'cross', '✕', 'x-supply', 2),
+    f4: tttPiece('f4', 'cross', '✕', 'x-supply', 4),
+    f5: tttPiece('f5', 'nought', '○', 'o-supply', 3),
+    f6: tttPiece('f6', 'nought', '○', 'o-supply', 6),
+  };
+  sec.appendChild(gridComponentEl(board, makeView(pieces, [], 'Tyler')));
+  sec.appendChild(ledgerPanel({
+    seq: 7, actor: 'Muse', open: false, admin: false,
+    actions: [
+      { seq: 21, type: 'annotation', text: 'Tyler takes the top row — three in a row. Game over.' },
+    ],
+  }));
+});
+
+// ---------------------------------------------------------------------------
+// Splendor tab — the bundled game in three states. The component fixtures
+// mirror setups/splendor.json exactly: same ids, labels, kinds, `holds`
+// designations and `at` placements (the gallery test pins the rendered
+// placements against the real config, so this cannot drift silently).
+// Card faces are illustrative prototypes in the same declared-data style.
+// ---------------------------------------------------------------------------
+
+const SP_GEMS = {
+  emerald: ['Emerald', '#1a9e54'], sapphire: ['Sapphire', '#2569c4'],
+  ruby: ['Ruby', '#cf2e35'], diamond: ['Diamond', '#7d94a8'],
+  onyx: ['Onyx', '#2b2b30'], gold: ['Gold', '#d9a41c'],
+};
+const SP_ROMAN = { 1: 'I', 2: 'II', 3: 'III' };
+const SP_TIER_BACK = { 1: '#2e7d46', 2: '#c99612', 3: '#2456a8' };
+const spBoardComp = { kind: 'board', id: 'table-board', label: 'Splendor table', width: 21, height: 24.5 };
+
+function spCost(spec) {
+  return spec.map(([gem, count]) => {
+    const [, color] = SP_GEMS[gem];
+    return { gem, count, color, image: `/assets/splendor/gems/${gem}.svg` };
+  });
+}
+function spCard(id, tier, gem, points, costSpec, component, positioned = true) {
+  const [label, color] = SP_GEMS[gem];
+  const piece = {
+    id, kind: 'card', label: `Tier ${SP_ROMAN[tier]} · ${label}`, tier, fromSupply: `deck-${tier}`,
+    bonus: { gem, color, image: `/assets/splendor/gems/${gem}.svg` },
+    points, cost: spCost(costSpec),
+    location: { component },
+  };
+  if (positioned) piece.location = { component, x: 0.28, y: 0.1 };
+  return piece;
+}
+function spNoble(id, n, costSpec, component, x) {
+  return {
+    id, kind: 'noble', label: `Noble ${n}`, fromSupply: 'noble-deck', points: 3,
+    cost: spCost(costSpec), location: { component, x, y: 0.05 },
+  };
+}
+function spToken(id, gem, component) {
+  const [label, color] = SP_GEMS[gem];
+  return {
+    id, kind: 'gem', label, color, image: `/assets/splendor/gems/${gem}.svg`,
+    fromSupply: `gem-${gem}`, location: { component },
+  };
+}
+
+// The full component set for one Splendor state: the board, the bank as a
+// 2×3 block beside the tiers, the decks, the noble deck, and every zone —
+// at the real config's placements.
+function spComponents(bank, decks, nobleDeckLeft) {
+  const comps = [spBoardComp];
+  const bankAt = {
+    emerald: { x: 12.5, y: 7 }, sapphire: { x: 15.25, y: 7 },
+    ruby: { x: 12.5, y: 9.4 }, diamond: { x: 15.25, y: 9.4 },
+    onyx: { x: 12.5, y: 11.8 }, gold: { x: 15.25, y: 11.8 },
+  };
+  for (const [key, at] of Object.entries(bankAt)) {
+    const [label, color] = SP_GEMS[key];
+    comps.push({
+      kind: 'supply', id: `gem-${key}`,
+      label: key === 'gold' ? 'Gold gems (wild)' : `${label} gems`,
+      count: key === 'gold' ? 5 : 4, remaining: bank[key],
+      piece: { kind: 'gem', label, color, image: `/assets/splendor/gems/${key}.svg` },
+      at: { ...at, w: 2.5, h: 2.25 },
+    });
+  }
+  const tierY = { 3: 7, 2: 10.5, 1: 14 };
+  for (const tier of [1, 2, 3]) {
+    comps.push({
+      kind: 'supply', id: `deck-${tier}`, label: `Tier ${SP_ROMAN[tier]} deck`,
+      remaining: decks[tier], pieces: [],
+      piece: { kind: 'card-back', label: `Tier ${SP_ROMAN[tier]}`, color: SP_TIER_BACK[tier], image: `/assets/splendor/backs/card-back-${tier}.svg` },
+      at: { x: 0, y: tierY[tier], w: 2, h: 3.25 },
+    });
+    for (let slot = 1; slot <= 4; slot++) {
+      comps.push({
+        kind: 'zone', id: `tier-${tier}-slot-${slot}`, label: `Tier ${SP_ROMAN[tier]} — slot ${slot}`,
+        holds: 'card', at: { x: 2.25 + (slot - 1) * 2.5, y: tierY[tier], w: 2.25, h: 3.25 },
+      });
+    }
+  }
+  comps.push({
+    kind: 'supply', id: 'noble-deck', label: 'Nobles deck', remaining: nobleDeckLeft, pieces: [],
+    piece: { kind: 'noble-back', label: 'Noble', color: '#4a2d6e', image: '/assets/splendor/backs/noble-back.svg' },
+    at: { x: 0, y: 3.5, w: 2, h: 3.25 },
+  });
+  const zones = [
+    ['nobles', 'Nobles', { x: 2.25, y: 3.5, w: 6, h: 3.25 }, true],
+    ['p2-reserved', 'Player 2 — reserved cards', { x: 8.5, y: 3.5, w: 4.5, h: 3.25 }, true],
+    ['p2-gems', 'Player 2 — gem pool', { x: 13.25, y: 3.5, w: 7.5, h: 3.25 }, false],
+    ['p1-gems', 'Player 1 — gem pool', { x: 0, y: 17.5, w: 7.5, h: 3.25 }, false],
+    ['p1-reserved', 'Player 1 — reserved cards', { x: 7.75, y: 17.5, w: 4.5, h: 3.25 }, true],
+    ['p2-cards', 'Player 2 — bought cards', { x: 0, y: 0, w: 21, h: 3.25 }, true],
+    ['p1-cards', 'Player 1 — bought cards', { x: 0, y: 21, w: 18, h: 3.25 }, true],
+  ];
+  for (const [id, label, at, holdsCard] of zones) {
+    const zone = { kind: 'zone', id, label, at };
+    if (holdsCard) zone.holds = 'card';
+    comps.push(zone);
+  }
+  return comps;
+}
+
+function spStateSection(name, note, { bank, decks, nobleDeckLeft, pieces, prestige }) {
+  section('splendor', name, note, (sec) => {
+    sec.appendChild(boardComponentEl(spBoardComp, spComponents(bank, decks, nobleDeckLeft),
+      makeView(pieces, [], 'Tyler')));
+    const p = panel('Counters');
+    p.appendChild(counterRowEl({ kind: 'counter', id: 'p1-prestige', label: 'P1 Prestige', value: prestige[0] }));
+    p.appendChild(counterRowEl({ kind: 'counter', id: 'p2-prestige', label: 'P2 Prestige', value: prestige[1] }));
+    sec.appendChild(p);
+  });
+}
+
+// Fresh deal: twelve face-up cards, three nobles, full bank, empty pools.
+{
+  const pieces = {};
+  const deal = [
+    [3, 'sapphire', 3, [['sapphire', 3], ['emerald', 3], ['ruby', 3]]],
+    [3, 'ruby', 3, [['ruby', 3], ['diamond', 3], ['onyx', 3]]],
+    [3, 'emerald', 4, [['diamond', 3], ['sapphire', 3], ['ruby', 3], ['onyx', 1]]],
+    [3, 'onyx', 5, [['diamond', 7]]],
+    [2, 'diamond', 2, [['sapphire', 1], ['emerald', 4], ['onyx', 2]]],
+    [2, 'onyx', 2, [['diamond', 3], ['ruby', 2], ['emerald', 2]]],
+    [2, 'sapphire', 1, [['sapphire', 2], ['emerald', 2], ['ruby', 3]]],
+    [2, 'ruby', 2, [['emerald', 3], ['onyx', 3]]],
+    [1, 'emerald', 0, [['sapphire', 1], ['ruby', 1], ['onyx', 1]]],
+    [1, 'sapphire', 0, [['emerald', 1], ['diamond', 1], ['onyx', 1]]],
+    [1, 'ruby', 0, [['emerald', 2], ['diamond', 1]]],
+    [1, 'diamond', 0, [['ruby', 2], ['onyx', 1]]],
+  ];
+  deal.forEach(([tier, gem, points, cost], i) => {
+    const slot = (i % 4) + 1;
+    pieces[`fd${i}`] = spCard(`fd${i}`, tier, gem, points, cost, `tier-${tier}-slot-${slot}`);
+  });
+  pieces.fn1 = spNoble('fn1', 1, [['emerald', 4], ['ruby', 4]], 'nobles', 0.02);
+  pieces.fn2 = spNoble('fn2', 2, [['sapphire', 4], ['diamond', 4]], 'nobles', 0.35);
+  pieces.fn3 = spNoble('fn3', 3, [['onyx', 3], ['ruby', 3], ['emerald', 3]], 'nobles', 0.68);
+  spStateSection('Fresh deal', 'A new two-player game as the setup deals it: twelve face-up cards across the three tiers, three nobles, the bank full (four of each colour, five gold), and both pools empty. Note the card faces: each is washed with a light tint of the colour it declares — the same colour as its border — so the bonus reads at a glance.',
+    { bank: { emerald: 4, sapphire: 4, ruby: 4, diamond: 4, onyx: 4, gold: 5 },
+      decks: { 1: 36, 2: 26, 3: 16 }, nobleDeckLeft: 7, pieces, prestige: [0, 0] });
+}
+
+// Mid-game: gems in both pools, cards bought and reserved, one noble gone.
+{
+  const pieces = {};
+  const slots = [
+    [3, 'diamond', 4, [['sapphire', 3], ['emerald', 3], ['onyx', 3]]],
+    [3, 'sapphire', 3, [['sapphire', 3], ['emerald', 3], ['ruby', 3]]],
+    [3, 'emerald', 3, [['emerald', 3], ['ruby', 3], ['diamond', 3]]],
+    [3, 'ruby', 4, [['onyx', 7]]],
+    [2, 'emerald', 2, [['ruby', 1], ['diamond', 4], ['sapphire', 2]]],
+    [2, 'ruby', 1, [['emerald', 3], ['diamond', 2]]],
+    [2, 'diamond', 2, [['sapphire', 1], ['emerald', 4], ['onyx', 2]]],
+    [2, 'onyx', 1, [['sapphire', 3], ['ruby', 2]]],
+    [1, 'diamond', 0, [['emerald', 1], ['sapphire', 1], ['ruby', 1]]],
+    [1, 'emerald', 0, [['sapphire', 1], ['ruby', 1], ['onyx', 1]]],
+    [1, 'onyx', 0, [['emerald', 2], ['sapphire', 1]]],
+    [1, 'sapphire', 0, [['diamond', 2], ['ruby', 1]]],
+  ];
+  slots.forEach(([tier, gem, points, cost], i) => {
+    const slot = (i % 4) + 1;
+    pieces[`md${i}`] = spCard(`md${i}`, tier, gem, points, cost, `tier-${tier}-slot-${slot}`);
+  });
+  pieces.mn1 = spNoble('mn1', 4, [['diamond', 4], ['onyx', 4]], 'nobles', 0.02);
+  pieces.mn2 = spNoble('mn2', 5, [['emerald', 3], ['sapphire', 3], ['ruby', 3]], 'nobles', 0.35);
+  // Player 1: two bought cards (1 + 2 = 3 prestige), one reserved, four tokens.
+  pieces.mb1 = spCard('mb1', 2, 'sapphire', 1, [['sapphire', 2], ['emerald', 2], ['ruby', 3]], 'p1-cards', false);
+  pieces.mb2 = spCard('mb2', 2, 'emerald', 2, [['ruby', 1], ['diamond', 4], ['sapphire', 2]], 'p1-cards', false);
+  pieces.mr1 = spCard('mr1', 1, 'ruby', 0, [['emerald', 2], ['diamond', 1]], 'p1-reserved', false);
+  ['emerald', 'emerald', 'ruby', 'gold'].forEach((gem, i) => {
+    pieces[`mt${i}`] = spToken(`mt${i}`, gem, 'p1-gems');
+  });
+  // Player 2: one bought card (2) and a noble (3) = 5 prestige, three tokens.
+  pieces.mu1 = spCard('mu1', 3, 'diamond', 2, [['emerald', 5], ['sapphire', 3]], 'p2-cards', false);
+  pieces.mu2 = spNoble('mu2', 1, [['emerald', 4], ['ruby', 4]], 'p2-cards', 0.02);
+  ['sapphire', 'sapphire', 'diamond'].forEach((gem, i) => {
+    pieces[`mv${i}`] = spToken(`mv${i}`, gem, 'p2-gems');
+  });
+  spStateSection('Mid-game', 'A game under way: Player 1 holds four tokens and has bought two cards (3 prestige) with a third reserved; Player 2 has bought one card and taken a noble (5 prestige). The bank shows what has been taken, the face-up slots have refilled with new cards, and one noble has left the row.',
+    { bank: { emerald: 2, sapphire: 2, ruby: 3, diamond: 3, onyx: 4, gold: 4 },
+      decks: { 1: 33, 2: 24, 3: 15 }, nobleDeckLeft: 7, pieces, prestige: [3, 5] });
+}
+
+// Late game: full bought rows, a noble each, thin decks, low bank.
+{
+  const pieces = {};
+  const slots = [
+    [3, 'ruby', 5, [['ruby', 7]]],
+    [3, 'emerald', 4, [['diamond', 3], ['sapphire', 3], ['ruby', 3], ['onyx', 1]]],
+    [3, 'sapphire', 3, [['sapphire', 3], ['emerald', 3], ['ruby', 3]]],
+    [3, 'diamond', 4, [['emerald', 3], ['ruby', 3], ['onyx', 3]]],
+    [2, 'onyx', 2, [['diamond', 3], ['ruby', 2], ['emerald', 2]]],
+    [2, 'diamond', 1, [['onyx', 3], ['sapphire', 2]]],
+    [2, 'ruby', 2, [['emerald', 3], ['onyx', 3]]],
+    [2, 'emerald', 1, [['diamond', 2], ['sapphire', 3]]],
+    [1, 'sapphire', 0, [['emerald', 1], ['diamond', 1], ['onyx', 1]]],
+    [1, 'ruby', 0, [['emerald', 2], ['diamond', 1]]],
+    [1, 'diamond', 0, [['ruby', 2], ['onyx', 1]]],
+    [1, 'emerald', 0, [['sapphire', 1], ['ruby', 1], ['onyx', 1]]],
+  ];
+  slots.forEach(([tier, gem, points, cost], i) => {
+    const slot = (i % 4) + 1;
+    pieces[`ld${i}`] = spCard(`ld${i}`, tier, gem, points, cost, `tier-${tier}-slot-${slot}`);
+  });
+  pieces.ln1 = spNoble('ln1', 6, [['sapphire', 3], ['diamond', 3], ['onyx', 3]], 'nobles', 0.02);
+  // Player 1: seven bought cards (13 prestige) plus a noble (3) = 16.
+  [[3, 'sapphire', 3], [2, 'emerald', 2], [2, 'ruby', 2], [2, 'diamond', 2],
+   [1, 'onyx', 2], [1, 'sapphire', 1], [1, 'emerald', 1]].forEach(([tier, gem, points], i) => {
+    pieces[`lb${i}`] = spCard(`lb${i}`, tier, gem, points, [['emerald', 1]], 'p1-cards', false);
+  });
+  pieces.lb7 = spNoble('lb7', 2, [['sapphire', 4], ['diamond', 4]], 'p1-cards', 0.02);
+  ['emerald', 'ruby', 'gold'].forEach((gem, i) => {
+    pieces[`lt${i}`] = spToken(`lt${i}`, gem, 'p1-gems');
+  });
+  // Player 2: six bought cards (10 prestige) plus a noble (3) = 13.
+  [[3, 'onyx', 3], [2, 'sapphire', 2], [2, 'emerald', 2], [1, 'ruby', 1],
+   [1, 'diamond', 1], [1, 'sapphire', 1]].forEach(([tier, gem, points], i) => {
+    pieces[`lu${i}`] = spCard(`lu${i}`, tier, gem, points, [['ruby', 1]], 'p2-cards', false);
+  });
+  pieces.lu6 = spNoble('lu6', 3, [['onyx', 3], ['ruby', 3], ['emerald', 3]], 'p2-cards', 0.02);
+  ['sapphire', 'onyx'].forEach((gem, i) => {
+    pieces[`lv${i}`] = spToken(`lv${i}`, gem, 'p2-gems');
+  });
+  spStateSection('Late game', 'Near the end: Player 1 has crossed 15 (16 prestige — seven bought cards and a noble) so the final round is triggered; Player 2 sits on 13. The bought rows fan their cards to fit, the decks are thin, the bank is low, and one noble remains unclaimed.',
+    { bank: { emerald: 1, sapphire: 0, ruby: 2, diamond: 1, onyx: 2, gold: 1 },
+      decks: { 1: 30, 2: 18, 3: 9 }, nobleDeckLeft: 7, pieces, prestige: [16, 13] });
+}
+
+// ---------------------------------------------------------------------------
+// Ninety-nine tab — the bundled card game in two states. The fixtures
+// mirror setups/ninety-nine.json (the 3-player game): same board, ids,
+// labels, `holds` designations and placements (the gallery test pins
+// them against the real config). Cards are classic-deck prototypes —
+// rank, suit, glyph and colour declared as data, faces drawn by the
+// renderer.
+// ---------------------------------------------------------------------------
+
+const NN_SUITS = {
+  '♠': ['spades', '#23232a'], '♥': ['hearts', '#c0272d'],
+  '♦': ['diamonds', '#c0272d'], '♣': ['clubs', '#23232a'],
+};
+const nnBoardComp = { kind: 'board', id: 'table-board', label: 'Ninety-nine table', width: 17.5, height: 15.5 };
+function nnCard(id, label, component) {
+  const glyph = label.slice(-1);
+  const [suit, color] = NN_SUITS[glyph];
+  return {
+    id, kind: 'playing-card', label, rank: label.slice(0, -1), suit, suitGlyph: glyph,
+    color, fromSupply: 'deck', location: { component },
+  };
+}
+function nnComponents(deckRemaining) {
+  const comps = [nnBoardComp, {
+    kind: 'supply', id: 'deck', label: 'Deck', remaining: deckRemaining, pieces: [],
+    piece: { kind: 'card-back', label: 'Deck', color: '#7a1f2b', image: '/assets/cards/card-back.svg' },
+    at: { x: 0, y: 8, w: 2, h: 3.25 },
+  }, {
+    kind: 'zone', id: 'trick', label: 'Trick', holds: 'card', at: { x: 5.75, y: 8, w: 6, h: 3.25 },
+  }];
+  const rows = [['p2', 'Player 2', 0], ['p3', 'Player 3', 4], ['p1', 'Player 1', 12]];
+  for (const [key, label, y] of rows) {
+    comps.push({ kind: 'zone', id: `${key}-bid`, label: `${label} — bid cards`, holds: 'card', at: { x: 0, y, w: 2.25, h: 3.25 } });
+    comps.push({ kind: 'zone', id: `${key}-hand`, label: `${label} — hand`, holds: 'card', at: { x: 2.5, y, w: 12, h: 3.25 } });
+    comps.push({ kind: 'zone', id: `${key}-won`, label: `${label} — won tricks`, holds: 'card', at: { x: 15, y, w: 2.5, h: 3.25 } });
+  }
+  return comps;
+}
+function nnStateSection(name, note, { deckRemaining, pieces, scores }) {
+  section('ninety-nine', name, note, (sec) => {
+    sec.appendChild(boardComponentEl(nnBoardComp, nnComponents(deckRemaining),
+      makeView(pieces, [], 'Tyler')));
+    const p = panel('Counters');
+    ['p1', 'p2', 'p3'].forEach((key, i) => {
+      p.appendChild(counterRowEl({
+        kind: 'counter', id: `${key}-score`,
+        label: `${key.toUpperCase()} Score`, value: scores[i],
+      }));
+    });
+    sec.appendChild(p);
+  });
+}
+
+{
+  const hands = {
+    p1: ['A♠', 'K♠', '9♠', 'A♥', 'Q♥', '8♥', 'K♦', 'J♦', '7♦', 'A♣', '10♣', '6♣'],
+    p2: ['Q♠', 'J♠', '7♠', 'K♥', 'J♥', '6♥', 'A♦', 'Q♦', '9♦', 'K♣', 'Q♣', '8♣'],
+    p3: ['10♠', '8♠', '6♠', '10♥', '9♥', '7♥', '10♦', '8♦', '6♦', 'J♣', '9♣', '7♣'],
+  };
+  const pieces = {};
+  for (const [key, labels] of Object.entries(hands)) {
+    labels.forEach((label, i) => {
+      pieces[`nh-${key}-${i}`] = nnCard(`nh-${key}-${i}`, label, `${key}-hand`);
+    });
+  }
+  nnStateSection('Fresh deal', 'A new game dealt from the classic deck\'s 36-card pack (ranks 6 to ace): twelve cards in each hand, the deck empty, bid zones and won-trick areas waiting. Each face is drawn from the card\'s declared rank, suit and colour — red suits over a pale rose tint, black suits over pale grey.',
+    { deckRemaining: 0, pieces, scores: [0, 0, 0] });
+}
+
+{
+  const pieces = {};
+  const put = (prefix, labels, component) => {
+    labels.forEach((label, i) => {
+      pieces[`${prefix}${i}`] = nnCard(`${prefix}${i}`, label, component);
+    });
+  };
+  // Bids are set aside (three each — their suits are the secret bids).
+  put('nb1-', ['K♠', '7♦', '6♣'], 'p1-bid');
+  put('nb2-', ['Q♥', '9♦', '8♣'], 'p2-bid');
+  put('nb3-', ['10♥', 'A♦', '7♣'], 'p3-bid');
+  // Two tricks played: Player 1 won the first, Player 3 the second.
+  put('nw1-', ['A♠', 'Q♠', '10♠'], 'p1-won');
+  put('nw3-', ['K♥', 'J♥', '9♥'], 'p3-won');
+  // A third trick is in the centre: Player 2 led, Player 1 followed,
+  // Player 3 is to play.
+  put('nt-', ['J♦', 'K♦'], 'trick');
+  put('nh1-', ['9♠', 'A♥', '8♥', 'J♠', 'Q♣', '6♠'], 'p1-hand');
+  put('nh2-', ['7♠', '6♥', 'A♣', '10♣', 'Q♦', '8♦'], 'p2-hand');
+  put('nh3-', ['8♠', '7♥', '10♦', '6♦', 'J♣', '9♣', 'K♣'], 'p3-hand');
+  nnStateSection('Mid-game — a trick in the centre', 'Two tricks down: each player has set their three bid-cards aside (their suits encode the bids — a club is 3 tricks, a heart 2, a spade 1, a diamond 0), Player 1 and Player 3 have a won trick each, and a third trick sits in the centre waiting on Player 3. The score counters carry the totals from earlier deals.',
+    { deckRemaining: 0, pieces, scores: [24, 17, 31] });
+}
+
+// Private hands — the same hand through the real per-viewer read path.
+// The fixture builds a tiny runtime with the engine itself (a hand zone
+// declaring `private: 'P1'`, five cards dealt in, Tyler claiming the
+// seat), then reads it back with summarize() — the exact function the
+// server's state read returns — once as the owner and once as an
+// opponent. The two sections below render those two reads: nothing is
+// faked for either view.
+const nnPrivateRuntime = createRuntime({
+  id: 'gallery-private-hand',
+  name: 'Private hand fixture',
+  seats: [{ id: 'P1', label: 'Player 1' }, { id: 'P2', label: 'Player 2' }],
+  events: [
+    {
+      type: 'component_added',
+      payload: {
+        component: {
+          id: 'p1-hand', kind: 'zone', label: 'Player 1 — hand', holds: 'card', private: 'P1',
+        },
+      },
+    },
+    ...['A♠', 'K♥', 'Q♦', '9♣', '7♥'].map((label) => {
+      const glyph = label.slice(-1);
+      const [suit, color] = NN_SUITS[glyph];
+      return {
+        type: 'piece_spawned',
+        payload: {
+          piece: {
+            kind: 'playing-card', label, rank: label.slice(0, -1), suit, suitGlyph: glyph, color,
+          },
+          to: { component: 'p1-hand' },
+        },
+      };
+    }),
+  ],
+}, 'gallery-private-hand', { gm: false, gmUsername: null, brief: null });
+appendAction(nnPrivateRuntime, {
+  type: 'seat_claimed', actor: 'Tyler', payload: { seat: 'P1', username: 'Tyler' },
+});
+const nnOwnerSummary = summarize(nnPrivateRuntime, 'Tyler');
+const nnOpponentSummary = summarize(nnPrivateRuntime, 'Janelle');
+const nnHandComp = nnOwnerSummary.components.find((c) => c.id === 'p1-hand');
+
+section('ninety-nine', 'Private hand — the owner\'s view', 'A hand zone can be declared a private player area (the zone names its owning seat in the config). Read back as the seat\'s holder, the cards are simply there — faces, colours and all. This is the same summarize() read the live server returns; the fixture table was built and dealt by the engine itself.', (sec) => {
+  sec.appendChild(zoneComponentEl(nnHandComp, makeView(nnOwnerSummary.pieces, [], 'Tyler')));
+});
+
+section('ninety-nine', 'Private hand — an opponent\'s view', 'The SAME hand, read back as another player: the server returns face-down placeholders and the count — the cards\' identities are not in the payload at all, so no client could show them. The table\'s GM is the one other reader who sees the faces.', (sec) => {
+  sec.appendChild(zoneComponentEl(nnHandComp, makeView(nnOpponentSummary.pieces, [], 'Janelle')));
 });

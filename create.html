@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>New game — Board Game Sandbox</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>🎲 New game</h1>
+  <p class="hint"><a href="/">← Back to the table</a></p>
+</header>
+
+<main class="create-page">
+  <section class="panel-block">
+    <div class="table-bar">
+      <label>Setup
+        <select id="setup-picker"></select>
+      </label>
+      <button id="create-table">Create table</button>
+    </div>
+    <div class="gm-create">
+      <label><input id="gm-checkbox" type="checkbox"> GM-run table</label>
+      <div id="gm-fields" hidden>
+        <label>GM username
+          <input id="gm-username" type="text" placeholder="e.g. Muse" autocomplete="off">
+        </label>
+        <label class="brief-label">Game brief — which game, the rules that matter, house rules, what the GM is responsible for
+          <textarea id="gm-brief" rows="4" placeholder="The selected setup's default brief appears here — edit it for this table if you like."></textarea>
+        </label>
+      </div>
+    </div>
+    <p id="message" class="message"></p>
+    <p class="hint">A GM-run table is turn-based: players draft their turns
+       and submit them to the GM, who approves or rejects each one before
+       it lands. An ordinary table is free-form — anyone can move
+       anything, and the ledger records who did it.</p>
+  </section>
+</main>
+
+<script type="module" src="create.js"></script>
+</body>
+</html>

@@ -8,10 +8,37 @@
 // belongs to the players and the GM reading the ledger.
 //
 // State comes from the server's stored current state; the ledger is shown
-// grouped per turn (per entry). Polling is "actions since N" every ~3s.
+// grouped per turn (per entry). Polling is "actions since N" on an
+// adaptive cadence (web/polling.js): fast while you are waiting on
+// someone else, slow while it is your turn at a GM table and the public
+// table cannot change under you.
 
 import { computeGhosts } from './ghost.js';
 import { usernameFromSearch } from './url-params.js';
+import { api, idemKey } from './api.js';
+import {
+  SEAT_GATED_TYPES,
+  summaryToState,
+  summaryWithState,
+  applyToSummary,
+  appendToLedger,
+  reconcileDecision,
+  createDraft,
+  draftState,
+  draftApply,
+  draftUndo,
+  draftRedo,
+  draftSubmission,
+  serializeDraft,
+  restoreDraft,
+} from './optimistic.js';
+import {
+  FAST_POLL_MS,
+  pollIntervalMs,
+  hasSubmittedTurnAwaiting,
+  mergeLedgerEntries,
+  endTurnToasts,
+} from './polling.js';
 import {
   ghostLegend,
   supplyRowEl,
@@ -41,9 +68,23 @@ let lastSeq = -1; // last action seq seen
 let lastPendingVersion = 0; // server counter for pending changes (GM tables)
 let pickedUp = null; // { kind:'piece', pieceId } | { kind:'spawn', supplyId }
 let pollTimer = null;
+// Optimistic moves (open tables + the GM's own moves): actions applied
+// locally at once and sent in the background, in order, through this
+// chain. `unacked` holds the sent-but-unconfirmed ones ({ key, type,
+// pieceId }) the light reconcile checks the events feed against.
+let unacked = [];
+let sendChain = Promise.resolve();
+// A non-GM player's turn on a GM table is a purely LOCAL draft: folded
+// over the public state, rendered solid, persisted in localStorage, and
+// sent only at submission as one batch. `draft` is null when no draft
+// exists; draftLoaded tracks whether storage was checked for this
+// table+username (a reload restores an in-progress turn).
+let draft = null;
+let draftLoaded = false;
+let draftViewCache = null; // the draft's folded engine state, per render cycle
 // Board viewport state, per board component id: the live transform plus
 // whether the initial fit-to-view has happened. Kept outside the DOM
-// because render() rebuilds the board on every poll — the transform must
+// because render() rebuilds the board wholesale — the transform must
 // survive that. The live elements are re-registered on each render.
 const boardViews = new Map(); // boardId -> { t: {tx,ty,scale}, fitted }
 const liveBoards = new Map(); // boardId -> { vp, surface }
@@ -56,10 +97,19 @@ $('#username').value = username;
 // like a manual entry (so it survives reloads), refresh the shareable
 // address-bar link, and re-render.
 function commitUsername(name) {
+  if (name !== username) {
+    // A different name is a different drafter: drop the in-memory draft
+    // (it persists under the old name's storage key) and let the new
+    // name's own saved draft load on the next poll.
+    draft = null;
+    draftViewCache = null;
+    draftLoaded = false;
+  }
   username = name;
   localStorage.setItem('bgs-username', username);
   $('#username').value = username;
   syncShareUrl();
+  maybeLoadDraft();
   render();
 }
 
@@ -69,6 +119,18 @@ $('#username').addEventListener('change', (e) => commitUsername(e.target.value.t
 // adopt it exactly as if it had been typed and committed in the field.
 const linkUsername = usernameFromSearch(location.search);
 if (linkUsername !== null) commitUsername(linkUsername);
+
+// The name gate: arriving with NO name at all — none in the link and
+// none saved on this device — goes to the dedicated name-choosing page
+// FIRST, before any table loads (a gate, not a modal over a half-loaded
+// table). The table id rides along so the picker lands you where you
+// were headed. Links that carry a name skip it entirely.
+const nameGated = !username;
+if (nameGated) {
+  const p = new URLSearchParams();
+  if (tableId) p.set('table', tableId);
+  location.replace(`/name.html${p.toString() ? `?${p}` : ''}`);
+}
 
 // The address bar is the shareable link: keep it carrying the table id
 // and, once a username is committed, the user parameter too — copying the
@@ -81,23 +143,9 @@ function syncShareUrl() {
 }
 
 // ---------------------------------------------------------------------------
-// API helpers
+// API helpers (the fetch wrapper + idempotency keys live in web/api.js,
+// shared with the create page)
 // ---------------------------------------------------------------------------
-
-async function api(method, path, body) {
-  const res = await fetch(path, {
-    method,
-    headers: body ? { 'content-type': 'application/json' } : undefined,
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-  return data;
-}
-
-function idemKey() {
-  return crypto.randomUUID ? crypto.randomUUID() : `k-${Date.now()}-${Math.random()}`;
-}
 
 async function sendAction(type, payload = {}) {
   if (!username) throw new Error('pick a username first');
@@ -126,66 +174,10 @@ async function act(fn) {
 // ---------------------------------------------------------------------------
 // Table lifecycle
 // ---------------------------------------------------------------------------
-
-$('#gm-checkbox').addEventListener('change', (e) => {
-  $('#gm-fields').hidden = !e.target.checked;
-  if (e.target.checked) applyDefaultBrief();
-});
-
-// --- Setup picker ------------------------------------------------------------
-// The registry comes from the server (GET /api/setups): bundled game
-// configs are data files, so the picker lists whatever is registered —
-// no setup is named in this code.
-let setups = [];
-let lastDefaultBrief = '';
-
-function selectedSetup() {
-  return setups.find((s) => s.id === $('#setup-picker').value) || null;
-}
-
-// Pre-fill the brief box with the selected setup's bundled default brief,
-// unless the user has typed their own (anything that isn't empty and
-// isn't the previous default counts as their own).
-function applyDefaultBrief() {
-  const setup = selectedSetup();
-  const def = (setup && setup.brief) || '';
-  const box = $('#gm-brief');
-  if (box.value === '' || box.value === lastDefaultBrief) box.value = def;
-  lastDefaultBrief = def;
-}
-
-async function loadSetups() {
-  const data = await api('GET', '/api/setups');
-  setups = data.setups || [];
-  const picker = $('#setup-picker');
-  picker.innerHTML = '';
-  for (const s of setups) {
-    const opt = document.createElement('option');
-    opt.value = s.id;
-    opt.textContent = s.name;
-    picker.appendChild(opt);
-  }
-  applyDefaultBrief();
-}
-$('#setup-picker').addEventListener('change', applyDefaultBrief);
-loadSetups().catch((err) => showMessage(err.message));
-
-$('#create-table').addEventListener('click', () =>
-  act(async () => {
-    const setupId = $('#setup-picker').value;
-    if (!setupId) throw new Error('no setup selected');
-    const body = { setupId };
-    if ($('#gm-checkbox').checked) {
-      const gmUsername = $('#gm-username').value.trim();
-      if (!gmUsername) throw new Error('a GM-run table needs the GM\'s username');
-      body.gm = true;
-      body.gmUsername = gmUsername;
-      body.brief = $('#gm-brief').value.trim() || null;
-    }
-    const { tableId: id } = await api('POST', '/api/tables', body);
-    openTable(id);
-  })
-);
+// Creating a table lives on its own page now (/create.html, linked from
+// the hamburger menu) — the setup picker, GM fields and brief box used
+// to eat this page's header. The creation logic's one home is
+// web/create.js.
 
 $('#join-table').addEventListener('click', () =>
   act(async () => {
@@ -204,43 +196,444 @@ function openTable(id) {
   entries = [];
   pendingEntries = [];
   pickedUp = null;
+  unacked = [];
+  sendChain = Promise.resolve();
+  draft = null;
+  draftViewCache = null;
+  draftLoaded = false;
   boardViews.clear();
   liveBoards.clear();
   syncShareUrl();
   $('#table-id-label').textContent = `Table: ${id} — share this id with the other players`;
   $('#table-area').hidden = false;
   $('#no-table').hidden = true;
-  if (pollTimer) clearInterval(pollTimer);
-  pollTimer = setInterval(() => poll().catch(() => {}), 3000);
-  poll().catch((err) => showMessage(err.message));
+  if (pollTimer) clearTimeout(pollTimer);
+  pollTimer = null;
+  poll().catch((err) => showMessage(err.message)); // poll() reschedules itself
 }
 
 // ---------------------------------------------------------------------------
-// Polling — "actions since N"; on any change, re-read state + ledger
+// Polling — "actions since N", adaptive cadence, incremental ledger
 // ---------------------------------------------------------------------------
+// The cadence follows what can actually change for this viewer (the pure
+// rules live in web/polling.js): at a GM table on my own turn, slow —
+// other players' turns are invisible until the GM approves them, so the
+// public table cannot change under me; while I am waiting on anyone else
+// (their move, the GM's ruling), fast; open tables always fast. poll()
+// reschedules itself after every run with the interval the CURRENT
+// situation calls for, so when the turn marker moves to me the cadence
+// adapts on the next cycle. My own actions still refresh immediately
+// (act() calls poll() directly, which also resets the timer).
 
-async function poll() {
+function currentPollInterval() {
+  if (!summary) return FAST_POLL_MS;
+  return pollIntervalMs({
+    gmMode: summary.gmMode,
+    gmUsername: summary.gmUsername,
+    username,
+    currentTurn: summary.markers ? summary.markers.current_turn : undefined,
+    awaitingApproval: hasSubmittedTurnAwaiting(pendingEntries, username),
+  });
+}
+
+function schedulePoll() {
+  if (pollTimer) clearTimeout(pollTimer);
+  pollTimer = null;
   if (!tableId) return;
-  // Reads name the reader (?as=): on a GM table that decides which pending
-  // entries I can see (my own, or all of them if I am the GM). Pending
-  // changes bump pendingVersion without touching the public action feed, so
-  // watch for that too.
+  pollTimer = setTimeout(() => poll().catch(() => {}), currentPollInterval());
+}
+
+// Download the current state and the ledger page (incremental, or the
+// full ledger when history was rewritten) and adopt them.
+async function fetchStateAndLedger(prevSeq, fullLedger) {
   const as = username ? `&as=${encodeURIComponent(username)}` : '';
   const asOnly = username ? `?as=${encodeURIComponent(username)}` : '';
-  const { events, latest, pendingVersion } = await api(
-    'GET',
-    `/api/tables/${tableId}/events?since=${lastSeq}${as}`
-  );
-  if (events.length > 0 || !summary || pendingVersion !== lastPendingVersion) {
+  summary = await api('GET', `/api/tables/${tableId}${asOnly}`);
+  const ledger = fullLedger
+    ? await api('GET', `/api/tables/${tableId}/ledger${asOnly}`)
+    : await api('GET', `/api/tables/${tableId}/ledger?since=${prevSeq}${as}`);
+  entries = fullLedger ? ledger.entries : mergeLedgerEntries(entries, ledger.entries);
+  pendingEntries = ledger.pending || [];
+}
+
+async function poll(opts = {}) {
+  if (!tableId) return;
+  try {
+    // While my own optimistic moves are unconfirmed, a background poll
+    // must not swap the state out from under them — each move's own
+    // reconcile runs when its POST settles and either confirms the
+    // optimistic state or falls back to a full refresh. A FORCED poll
+    // (the failure resync) always runs and always downloads in full.
+    if (!opts.force && unacked.length > 0) return;
+    // Reads name the reader (?as=): on a GM table that decides which pending
+    // entries I can see (my own, or all of them if I am the GM). Pending
+    // changes bump pendingVersion without touching the public action feed, so
+    // watch for that too.
+    const as = username ? `&as=${encodeURIComponent(username)}` : '';
+    const prevSeq = lastSeq;
+    const { events, latest, pendingVersion } = await api(
+      'GET',
+      `/api/tables/${tableId}/events?since=${prevSeq}${as}`
+    );
+    // An undo drops entries and rewinds the global action counter, so the
+    // feed's latest seq REGRESSES below the seq we have already seen.
+    // History has been rewritten: the incremental ledger merge cannot be
+    // trusted, and the state has been restored to an earlier snapshot —
+    // treat it as a change and fall back to a full ledger fetch.
+    const regressed = latest < prevSeq;
+    const changed =
+      opts.force ||
+      regressed || events.length > 0 || !summary || pendingVersion !== lastPendingVersion;
+    // A no-op poll costs nothing: no state fetch, no ledger fetch, and —
+    // the board DOM is rebuilt wholesale by render() — no re-render.
+    if (!changed) return;
     lastSeq = latest;
     lastPendingVersion = pendingVersion;
-    summary = await api('GET', `/api/tables/${tableId}${asOnly}`);
-    const ledger = await api('GET', `/api/tables/${tableId}/ledger${asOnly}`);
-    entries = ledger.entries;
-    pendingEntries = ledger.pending || [];
+    // The ledger downloads incrementally: only the entries that changed
+    // since our action watermark (plus the always-current final entry),
+    // merged over the ones we already hold. Undo (and a forced resync)
+    // is the exception: the full ledger replaces what we hold.
+    await fetchStateAndLedger(prevSeq, regressed || !!opts.force);
+    if (opts.force) unacked = [];
+    maybeLoadDraft();
+    render();
+    notifyEndTurnSignals(events, prevSeq);
+  } finally {
+    schedulePoll();
   }
+}
+
+// ---------------------------------------------------------------------------
+// End-turn toasts — the other players' social signal, made visible
+// ---------------------------------------------------------------------------
+// On an open table, "End turn" records a flagged annotation in the
+// ledger ("Tyler ended their turn"); when a poll downloads a NEW one
+// authored by someone else, this viewer gets a transient toast. The
+// decision — which actions qualify — is the pure endTurnToasts in
+// web/polling.js (never my own, never the page-load catch-up, never on
+// GM tables); this section is only the DOM.
+
+function notifyEndTurnSignals(events, since) {
+  if (!summary) return;
+  const texts = endTurnToasts(events, { since, username, gmMode: summary.gmMode });
+  for (const text of texts) showToast(text);
+}
+
+function showToast(text) {
+  const box = $('#toasts');
+  if (!box) return;
+  const el = document.createElement('div');
+  el.className = 'toast';
+  el.textContent = text;
+  box.appendChild(el);
+  // Fade/slide in on the next frame, out again after a few seconds, then
+  // remove. Purely visual: the container is pointer-transparent, the
+  // toast takes no focus and blocks nothing.
+  requestAnimationFrame(() => el.classList.add('show'));
+  setTimeout(() => {
+    el.classList.remove('show');
+    setTimeout(() => el.remove(), 350);
+  }, 4500);
+}
+
+// ---------------------------------------------------------------------------
+// Optimistic moves — apply now, send in the background, reconcile light
+// ---------------------------------------------------------------------------
+// On open tables (and for the GM's own moves on GM tables) a movement
+// used to wait on POST → events → full state → full ledger → re-render
+// before the piece moved on screen (~0.5s). Now the movement folds into
+// the local state with the engine's own applyEvent and renders at once;
+// the POST follows on a serialized chain, and when it settles a LIGHT
+// check (one events-feed read) reconciles: if the feed advanced only by
+// my own actions, the optimistic state stands and nothing else is
+// downloaded. Divergence (someone else acted, an undo rewrote history,
+// a spawn resolved differently) or a failed POST falls back to a full
+// resync, which visibly undoes the optimistic change.
+
+function optimisticAction(type, payload) {
+  if (!username) throw new Error('pick a username first');
+  const key = idemKey();
+  const at = Date.now();
+  const res = applyToSummary(summary, { type, actor: username, payload, key, at });
+  if (!res.ok) throw new Error(res.error);
+  summary = res.summary;
+  entries = appendToLedger(entries, res.before, res.action);
+  const job = {
+    tableId,
+    key,
+    type,
+    wirePayload: structuredClone(payload),
+    cancelled: false,
+  };
+  unacked.push({ key, type, pieceId: res.action.payload.pieceId || null });
+  queuedJobs.push(job);
+  render();
+  sendChain = sendChain.then(() => runOptimisticSend(job));
+}
+
+// Sends still waiting behind the chain — a failure or a divergence
+// cancels them all (their premise was the state that just changed).
+const queuedJobs = [];
+
+// The sends run one at a time, in the order the moves were made — the
+// server's fold order then matches the local fold order exactly.
+async function runOptimisticSend(job) {
+  const qi = queuedJobs.indexOf(job);
+  if (qi >= 0) queuedJobs.splice(qi, 1);
+  if (job.cancelled || job.tableId !== tableId) return;
+  try {
+    await api('POST', `/api/tables/${tableId}/events`, {
+      type: job.type,
+      actor: username,
+      payload: job.wirePayload,
+      idempotencyKey: job.key,
+    });
+  } catch (err) {
+    // The move did not land. Drop everything of mine still queued (its
+    // premise was the state this move was folded into), show the error,
+    // and force a full resync: the optimistic change is visibly undone.
+    for (const j of queuedJobs) j.cancelled = true;
+    queuedJobs.length = 0;
+    unacked = [];
+    showMessage(err.message);
+    await poll({ force: true }).catch(() => {});
+    return;
+  }
+  await reconcileOptimistic().catch(() => poll({ force: true }).catch(() => {}));
+}
+
+async function reconcileOptimistic() {
+  const prevSeq = lastSeq;
+  const as = username ? `&as=${encodeURIComponent(username)}` : '';
+  const { events, latest, pendingVersion } = await api(
+    'GET',
+    `/api/tables/${tableId}/events?since=${prevSeq}${as}`
+  );
+  const decision = reconcileDecision({ events, latest, prevSeq, unacked });
+  if (decision.confirmed) {
+    lastSeq = latest;
+    const confirmed = new Set(decision.confirmedKeys);
+    unacked = unacked.filter((u) => !confirmed.has(u.key));
+    if (pendingVersion !== lastPendingVersion) {
+      // The public state did not move, but the pending list did (a
+      // submission or ruling on a GM table): the ledger page carries
+      // it — fetch just that, never the state.
+      lastPendingVersion = pendingVersion;
+      const ledger = await api(
+        'GET',
+        `/api/tables/${tableId}/ledger?since=${prevSeq}${as}`
+      );
+      entries = mergeLedgerEntries(entries, ledger.entries);
+      pendingEntries = ledger.pending || [];
+      render();
+    }
+    return;
+  }
+  // The feed holds something my actions don't explain: fall back to a
+  // full refresh and drop the rest of my queue — the world changed
+  // under it, so its local folds are no longer a safe premise.
+  for (const j of queuedJobs) j.cancelled = true;
+  queuedJobs.length = 0;
+  await poll({ force: true });
+}
+
+// Confirmed-path controls that change whose turn it is (end turn,
+// approve/reject, undo, pass play) wait for the optimistic queue to
+// settle first, so their POST can never overtake a move still in flight.
+function settleOptimistic() {
+  return sendChain;
+}
+
+// ---------------------------------------------------------------------------
+// Local draft turns — a non-GM player on a GM table
+// ---------------------------------------------------------------------------
+// Nothing is sent while drafting: movements fold into a private draft
+// over the public state (web/optimistic.js), the draft's pieces render
+// as ordinary solid pieces — locally, the player HAS made those moves —
+// and the draft persists in localStorage so a reload on this device
+// doesn't lose an in-progress turn. The GM sees nothing of a draft in
+// progress; at Submit turn the whole draft goes as ONE batch
+// (POST /submit-turn) and only then becomes a pending entry.
+
+function draftMode() {
+  return !!(summary && summary.gmMode && username && username !== summary.gmUsername);
+}
+
+function draftStorageKey() {
+  return `bgs-draft:${tableId}:${username}`;
+}
+
+function saveDraft() {
+  if (!tableId || !username) return;
+  if (draft && draft.actions.length > 0) {
+    localStorage.setItem(draftStorageKey(), serializeDraft(draft));
+  } else {
+    localStorage.removeItem(draftStorageKey());
+  }
+}
+
+function clearDraft() {
+  draft = null;
+  draftViewCache = null;
+  saveDraft();
+}
+
+function maybeLoadDraft() {
+  if (draftLoaded || !summary || !tableId || !username) return;
+  draftLoaded = true;
+  if (!draftMode()) return;
+  const restored = restoreDraft(localStorage.getItem(draftStorageKey()));
+  if (restored) {
+    draft = restored;
+    draftViewCache = null;
+  }
+}
+
+// The client-side mirror of the server's submission gates, checked
+// before a movement joins the draft (the server re-checks the whole
+// batch at submission — this is the early, friendly copy of the same
+// messages).
+function draftGateError(type) {
+  if (
+    SEAT_GATED_TYPES.has(type) &&
+    !summary.seats.some((s) => s.username === username)
+  ) {
+    return `"${username}" holds no seat at this table — claim a seat before moving pieces`;
+  }
+  const awaitingOther = pendingEntries.find(
+    (p) => p.status === 'pending' && !p.open && p.actor !== username
+  );
+  if (awaitingOther) {
+    return `${awaitingOther.actor}'s turn is waiting for GM approval — no movements until the GM approves or rejects it`;
+  }
+  const mineAwaiting = pendingEntries.find(
+    (p) => p.status === 'pending' && !p.open && p.actor === username
+  );
+  if (mineAwaiting) {
+    return 'your previous turn is still waiting for GM approval — you cannot add movements until the GM approves or rejects it';
+  }
+  const current = summary.markers.current_turn;
+  if (!current) {
+    return 'the GM has not passed play to anyone yet — no movements until the GM sets whose turn it is';
+  }
+  if (current !== username) {
+    return `not your turn — the GM has passed play to ${current}`;
+  }
+  return null;
+}
+
+function draftAction(type, payload) {
+  if (!username) throw new Error('pick a username first');
+  const gate = draftGateError(type);
+  if (gate) throw new Error(gate);
+  if (!draft) draft = createDraft(summaryToState(summary));
+  const res = draftApply(draft, {
+    type,
+    actor: username,
+    payload,
+    key: idemKey(),
+    at: Date.now(),
+  });
+  if (!res.ok) throw new Error(res.error);
+  draftViewCache = null;
+  saveDraft();
   render();
 }
+
+// The one routing decision every movement gesture goes through: draft
+// locally on a GM table (as a non-GM player), optimistic elsewhere.
+function routeAction(type, payload) {
+  if (draftMode()) return draftAction(type, payload);
+  return optimisticAction(type, payload);
+}
+
+// The summary the board actually renders from: with a draft in progress
+// it is the public summary with the draft's folded state laid over it —
+// the draft's pieces ARE the pieces on this screen, solid and real.
+function effectiveSummary() {
+  if (!draft || draft.actions.length === 0) return summary;
+  if (!draftViewCache) draftViewCache = draftState(draft);
+  return summaryWithState(summary, draftViewCache);
+}
+
+// Submit turn: the whole draft as one batch. On success the turn is the
+// server's — the draft clears and only the pending list is refreshed
+// (public state provably did not change). On failure the server's
+// reason shows and the draft stays exactly as it was, ready to fix.
+async function submitDraft() {
+  if (!draft || draft.actions.length === 0) {
+    throw new Error('your draft is empty — make a move first, then submit the turn');
+  }
+  const body = draftSubmission(draft, username);
+  await api('POST', `/api/tables/${tableId}/submit-turn`, {
+    ...body,
+    idempotencyKey: idemKey(),
+  });
+  clearDraft();
+  try {
+    const prevSeq = lastSeq;
+    const as = username ? `&as=${encodeURIComponent(username)}` : '';
+    const { latest, pendingVersion } = await api(
+      'GET',
+      `/api/tables/${tableId}/events?since=${prevSeq}${as}`
+    );
+    lastSeq = latest;
+    lastPendingVersion = pendingVersion;
+    const ledger = await api(
+      'GET',
+      `/api/tables/${tableId}/ledger?since=${prevSeq}${as}`
+    );
+    entries = mergeLedgerEntries(entries, ledger.entries);
+    pendingEntries = ledger.pending || [];
+    render();
+  } catch {
+    await poll({ force: true }).catch(() => {});
+  }
+}
+
+function undoDraftAction() {
+  if (draft && draftUndo(draft)) {
+    draftViewCache = null;
+    saveDraft();
+    render();
+  }
+}
+
+function redoDraftAction() {
+  if (draft && draftRedo(draft)) {
+    draftViewCache = null;
+    saveDraft();
+    render();
+  }
+}
+
+function discardDraft() {
+  if (!draft || draft.actions.length === 0) return;
+  clearDraft();
+  render();
+}
+
+$('#draft-undo').addEventListener('click', undoDraftAction);
+$('#draft-redo').addEventListener('click', redoDraftAction);
+$('#discard-draft').addEventListener('click', discardDraft);
+
+// Draft undo/redo on the keyboard too — only while drafting, and never
+// while typing in a field (the browser's own text undo wins there).
+document.addEventListener('keydown', (e) => {
+  if (!draftMode() || !draft) return;
+  const target = e.target;
+  if (target && (target.closest('input, textarea, select') || target.isContentEditable)) return;
+  const mod = e.ctrlKey || e.metaKey;
+  if (!mod) return;
+  const key = e.key.toLowerCase();
+  if (key === 'z' && !e.shiftKey) {
+    e.preventDefault();
+    undoDraftAction();
+  } else if ((key === 'z' && e.shiftKey) || key === 'y') {
+    e.preventDefault();
+    redoDraftAction();
+  }
+});
 
 // ---------------------------------------------------------------------------
 // Actions — generic movements only
@@ -249,6 +642,31 @@ async function poll() {
 $('#end-turn').addEventListener('click', () =>
   act(async () => {
     if (!username) throw new Error('pick a username first');
+    // On a GM table the button is "Submit turn": it sends the local
+    // draft as one batch (and nothing else — there is no server-side
+    // draft for end-turn to close any more).
+    if (draftMode()) {
+      await submitDraft();
+      return;
+    }
+    await settleOptimistic();
+    // Open table: ending a turn is a social signal, not a gate — anyone
+    // can still move anything afterwards, me included. Record it in the
+    // ledger as an annotation (the generic vocabulary), flagged
+    // signal: 'end_turn' so the other players' pages can toast it; the
+    // ordinary end-turn call below then closes my entry, so the moves
+    // list reads as one finished turn. (The end-turn endpoint alone
+    // could not carry this: it creates no entry of its own — with no
+    // open entry it is a no-op, and with one open it would silently
+    // close it, possibly another player's.) On a GM table this button's
+    // confirmed path is unchanged — for the GM it closes their entry,
+    // and a player's submission is the draft flow above.
+    if (summary && !summary.gmMode) {
+      await sendAction('annotation', {
+        text: `${username} ended their turn`,
+        signal: 'end_turn',
+      });
+    }
     await api('POST', `/api/tables/${tableId}/end-turn`, {
       actor: username,
       idempotencyKey: idemKey(),
@@ -260,6 +678,7 @@ $('#end-turn').addEventListener('click', () =>
 // marker to the next claimed player, then close my ledger entry.
 $('#pass-turn').addEventListener('click', () =>
   act(async () => {
+    await settleOptimistic();
     const claimed = summary.seats.filter((s) => s.username).map((s) => s.username);
     if (claimed.length === 0) throw new Error('no seats claimed yet');
     const current = summary.markers.current_turn;
@@ -274,14 +693,24 @@ $('#pass-turn').addEventListener('click', () =>
 );
 
 $('#undo-turn').addEventListener('click', () =>
-  act(() => api('POST', `/api/tables/${tableId}/undo`, { actor: username }))
+  act(async () => {
+    await settleOptimistic();
+    await api('POST', `/api/tables/${tableId}/undo`, { actor: username });
+  })
 );
 
 $('#add-annotation').addEventListener('click', () =>
   act(async () => {
     const text = $('#annotation-text').value.trim();
     if (!text) throw new Error('write the annotation first');
-    await sendAction('annotation', { text });
+    // A player's annotation on a GM table is part of their turn: it
+    // joins the local draft and is submitted with it. Everywhere else
+    // it lands immediately, as before.
+    if (draftMode()) {
+      draftAction('annotation', { text });
+    } else {
+      await sendAction('annotation', { text });
+    }
     $('#annotation-text').value = '';
   })
 );
@@ -290,12 +719,14 @@ $('#add-annotation').addEventListener('click', () =>
 // Approve: the pending turn folds into the public state and ledger.
 // Reject: it goes back to the player with the GM's reason attached.
 async function approvePending(pendingId) {
+  await settleOptimistic();
   await api('POST', `/api/tables/${tableId}/approve-turn`, { actor: username, pendingId });
 }
 
 async function rejectPending(pendingId) {
   const text = prompt('Why is this turn rejected? The player will see this note.');
   if (!text || !text.trim()) throw new Error('a rejection needs a reason');
+  await settleOptimistic();
   await api('POST', `/api/tables/${tableId}/reject-turn`, {
     actor: username,
     pendingId,
@@ -309,6 +740,7 @@ $('#pass-play-btn').addEventListener('click', () =>
   act(async () => {
     const target = $('#pass-target').value;
     if (!target) throw new Error('no seated player to pass to yet');
+    await settleOptimistic();
     await sendAction('marker_set', { key: 'current_turn', value: target });
     await api('POST', `/api/tables/${tableId}/end-turn`, {
       actor: username,
@@ -317,11 +749,15 @@ $('#pass-play-btn').addEventListener('click', () =>
   })
 );
 
-async function completeMove(drag, to) {
+// A completed drag/tap-drop: routed to the local draft on a GM table
+// (as a non-GM player) or to the optimistic path everywhere else. Both
+// apply locally at once and throw synchronously on a local validation
+// failure, so act() can show the reason and nothing is sent.
+function completeMove(drag, to) {
   if (drag.kind === 'spawn') {
-    await sendAction('piece_spawned', { fromSupply: drag.supplyId, to });
+    routeAction('piece_spawned', { fromSupply: drag.supplyId, to });
   } else {
-    await sendAction('piece_moved', { pieceId: drag.pieceId, to });
+    routeAction('piece_moved', { pieceId: drag.pieceId, to });
   }
 }
 
@@ -495,7 +931,7 @@ function addDropTarget(el, onDrop) {
 }
 
 function piecesAt(componentId, cell) {
-  return Object.values(summary.pieces).filter(
+  return Object.values(effectiveSummary().pieces).filter(
     (p) => p.location.component === componentId && (cell == null || p.location.cell === cell)
   );
 }
@@ -512,13 +948,20 @@ function piecesAt(componentId, cell) {
 
 function render() {
   if (!summary) return;
-  const components = summary.components;
+  // The board renders from the EFFECTIVE summary: the public state, or
+  // — while I am drafting a turn on a GM table — my local draft folded
+  // over it, its pieces solid and ordinary. Ghosts are computed against
+  // the PUBLIC pieces only: they are the overlay for SUBMITTED pending
+  // turns (mine awaiting the GM, or — as GM — another player's).
+  const vs = effectiveSummary();
+  const components = vs.components;
   const byKind = (kind) => components.filter((c) => c.kind === kind);
 
-  // Ghosts from the pending entries visible to me (mine, or — as GM —
-  // other players'). Public rendering below is untouched; ghosts are an
-  // overlay computed purely from pending prevState + actions vs public.
-  const ghostView = computeGhosts(summary.pieces, pendingEntries, username);
+  const ghostEntries =
+    draft && draft.actions.length > 0
+      ? pendingEntries.filter((p) => !(p.actor === username && p.open))
+      : pendingEntries;
+  const ghostView = computeGhosts(summary.pieces, ghostEntries, username);
   const ghostsAt = (componentId, cell) =>
     ghostView.ghosts.filter(
       (g) => g.piece.location.component === componentId && (cell == null || g.piece.location.cell === cell)
@@ -537,17 +980,30 @@ function render() {
   const view = { piecesAt, ghostsAt, removedAt };
   const env = {
     isPicked,
+    anyPicked: () => pickedUp !== null,
+    // A tap landed on a piece sitting inside a drop target while another
+    // piece was in hand: the builders routed it to that target's drop
+    // handler — complete the drop with the in-hand piece. The drop event
+    // is null, so zone drops land position-less and arrange in the zone
+    // grid, exactly like a tap on the target's own empty area.
+    completeTapDrop: (onDrop) => {
+      if (!pickedUp) return false;
+      const drag = pickedUp;
+      pickedUp = null;
+      act(() => onDrop(drag, null));
+      return true;
+    },
     togglePick: (drag) => {
       pickedUp = isPicked(drag) ? null : drag;
       render();
     },
     wireDrop: addDropTarget,
     // Dropping a piece that came from a supply returns it (piece_removed).
-    supplyDrop: (supply) => async (drag) => {
+    supplyDrop: (supply) => (drag) => {
       if (drag.kind !== 'piece') return;
-      const piece = summary.pieces[drag.pieceId];
+      const piece = effectiveSummary().pieces[drag.pieceId];
       if (piece && piece.fromSupply === supply.id) {
-        await sendAction('piece_removed', { pieceId: piece.id });
+        routeAction('piece_removed', { pieceId: piece.id });
       } else {
         throw new Error('only pieces from this supply can be returned to it');
       }
@@ -567,7 +1023,7 @@ function render() {
     },
     claimSeat: (seat) => act(() => sendAction('seat_claimed', { seat: seat.id, username })),
     counterDelta: (counter, delta) =>
-      act(() => sendAction('counter_changed', { counterId: counter.id, delta })),
+      act(() => routeAction('counter_changed', { counterId: counter.id, delta })),
     approve: (p) => act(() => approvePending(p.id)),
     reject: (p) => act(() => rejectPending(p.id)),
     // Board viewports: render.js draws the surface and controls from this
@@ -624,7 +1080,28 @@ function render() {
   }
 
   // --- Status ---------------------------------------------------------------
-  $('#status').textContent = statusText(summary, username);
+  $('#status').textContent = statusText(vs, username);
+  if (draft && draft.actions.length > 0) {
+    const n = draft.actions.length;
+    $('#status').textContent +=
+      ` · 📝 drafting locally — ${n} action${n === 1 ? '' : 's'} not sent yet; ` +
+      'Submit turn sends them to the GM';
+  }
+
+  // Turn controls in draft mode: End turn becomes Submit turn (enabled
+  // only with a draft to send), and the draft's own undo/redo/discard
+  // controls appear. Outside draft mode they stay hidden — the server
+  // Undo in the same row is the open-table/GM one, as before.
+  const inDraftMode = draftMode();
+  $('#end-turn').textContent = inDraftMode ? 'Submit turn' : 'End turn';
+  $('#end-turn').disabled = inDraftMode && !(draft && draft.actions.length > 0);
+  const hasDraft = !!(draft && draft.actions.length > 0);
+  $('#draft-undo').hidden = !inDraftMode;
+  $('#draft-redo').hidden = !inDraftMode;
+  $('#discard-draft').hidden = !inDraftMode;
+  $('#draft-undo').disabled = !hasDraft;
+  $('#draft-redo').disabled = !(draft && draft.redoStack.length > 0);
+  $('#discard-draft').disabled = !hasDraft;
 
   // Passing the turn by hand is the GM's job on a GM table.
   $('#pass-turn').hidden = summary.gmMode && username !== summary.gmUsername;
@@ -637,12 +1114,12 @@ function render() {
   // --- Seats ------------------------------------------------------------------
   const seatsEl = $('#seats');
   seatsEl.innerHTML = '';
-  for (const seat of summary.seats) {
+  for (const seat of vs.seats) {
     seatsEl.appendChild(seatRowEl(seat, env));
   }
 
   // --- Markers ------------------------------------------------------------------
-  $('#markers').innerHTML = markerRowsHtml(summary.markers);
+  $('#markers').innerHTML = markerRowsHtml(vs.markers);
 
   // --- Counters -------------------------------------------------------------------
   const counters = byKind('counter');
@@ -700,5 +1177,83 @@ function render() {
   ledgerEl.scrollTop = ledgerEl.scrollHeight;
 }
 
+// ---------------------------------------------------------------------------
+// Hamburger menu — New game, the gallery, and tables in progress
+// ---------------------------------------------------------------------------
+// The tables list is fetched when the menu OPENS (never polled): every
+// table the server knows, most recent activity first. There is no
+// reliable "finished" flag in the data, so nothing is hidden as
+// finished — each row says what identifies the table: the setup, who
+// is seated, whose turn it is on a GM table, and anything waiting on
+// the GM. Rows link with the viewer's name carried, per the link
+// convention.
+
+const menuEl = $('#menu');
+const menuBtn = $('#menu-btn');
+
+function closeMenu() {
+  menuEl.hidden = true;
+}
+
+async function openMenu() {
+  menuEl.hidden = false;
+  const list = $('#menu-tables');
+  list.innerHTML = '<p class="hint">Loading…</p>';
+  try {
+    const as = username ? `?as=${encodeURIComponent(username)}` : '';
+    const { tables } = await api('GET', `/api/tables${as}`);
+    const sorted = [...(tables || [])].sort(
+      (a, b) => (b.lastActivityAt || 0) - (a.lastActivityAt || 0)
+    );
+    list.innerHTML = '';
+    if (sorted.length === 0) {
+      list.innerHTML = '<p class="hint">No tables yet.</p>';
+      return;
+    }
+    for (const t of sorted) {
+      const a = document.createElement('a');
+      a.className = 'menu-table';
+      const params = new URLSearchParams({ table: t.tableId });
+      if (username) params.set('user', username);
+      a.href = `/?${params}`;
+      const title = document.createElement('span');
+      title.className = 'menu-table-title';
+      title.textContent = t.setupName || t.tableId;
+      const detail = document.createElement('span');
+      detail.className = 'menu-table-detail';
+      const bits = [];
+      bits.push(t.players && t.players.length ? t.players.join(' + ') : 'no players seated yet');
+      if (t.gmMode) {
+        bits.push(`GM: ${t.gmUsername}`);
+        if (t.currentTurn) bits.push(`turn: ${t.currentTurn}`);
+        if (t.pendingCount) bits.push(`${t.pendingCount} waiting on the GM`);
+      } else if (t.openEntry) {
+        bits.push(`open turn: ${t.openEntry.actor}`);
+      }
+      detail.textContent = bits.join(' · ');
+      a.append(title, detail);
+      list.appendChild(a);
+    }
+  } catch (err) {
+    list.innerHTML = '';
+    const p = document.createElement('p');
+    p.className = 'hint';
+    p.textContent = `Could not load tables: ${err.message}`;
+    list.appendChild(p);
+  }
+}
+
+menuBtn.addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (menuEl.hidden) openMenu().catch(() => {});
+  else closeMenu();
+});
+document.addEventListener('click', (e) => {
+  if (!menuEl.hidden && !menuEl.contains(e.target)) closeMenu();
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') closeMenu();
+});
+
 // Join automatically if the URL already names a table (shared link / refresh).
-if (tableId) openTable(tableId);
+if (tableId && !nameGated) openTable(tableId);

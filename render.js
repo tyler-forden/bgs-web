@@ -18,6 +18,9 @@
 const NOOP = () => {};
 const DEFAULT_ENV = {
   isPicked: () => false, // (drag) -> bool: is this piece/supply picked up?
+  anyPicked: () => false, // () -> bool: is anything picked up right now?
+  completeTapDrop: () => false, // (onDrop) -> bool: complete the in-hand
+  //                             tap-to-drop through a drop target's handler
   togglePick: NOOP, //      (drag): a piece/supply was clicked
   wireDrop: NOOP, //        (el, onDrop): make el a drop target for drags
   gridDrop: () => null, //  (comp, idx) -> onDrop(drag, event) | null
@@ -61,6 +64,43 @@ export function isCardData(x) {
   return !!x && (x.cost != null || typeof x.points === 'number');
 }
 
+// Playing-card data: a prototype declaring a `rank` and a `suitGlyph`
+// (plus a `suit` name and a declared colour — red for hearts/diamonds,
+// black for spades/clubs, in the classic deck). This is the classic
+// deck's asset shape: the face is drawn from the declarations — rank and
+// suit glyph in the corners, the glyph large in the centre — the same
+// "renderer draws declared data" rule as the development cards above,
+// for a different card family. No game is named here; any config may
+// deal from the classic deck (see setups/deck.mjs).
+export function isPlayingCardData(x) {
+  return !!x && typeof x.rank === 'string' && typeof x.suitGlyph === 'string';
+}
+
+// The colour a card-shaped piece declares for itself, if any: its bonus
+// colour (the one the card border already uses) or a top-level declared
+// colour. This is the asset-definition rule for card faces: a prototype
+// declares a colour, and the renderer derives the face's treatment from
+// it — until the prototype declares an `image`, which replaces the
+// generated look wholesale (see fillPiece).
+export function cardColor(x) {
+  if (!isCardData(x)) return null;
+  if (x.bonus && typeof x.bonus.color === 'string' && x.bonus.color) return x.bonus.color;
+  if (typeof x.color === 'string' && x.color) return x.color;
+  return null;
+}
+
+// A pale wash of a declared colour: the hue kept at a low ratio against
+// white, so a card face tinted with it reads as that colour at a glance
+// while the card's dark text stays legible on top. Returns an rgb()
+// string, or null for anything that isn't a #rrggbb colour.
+export function lightTint(hex, ratio = 0.15) {
+  const m = /^#?([0-9a-f]{6})$/i.exec(String(hex || '').trim());
+  if (!m) return null;
+  const n = parseInt(m[1], 16);
+  const mix = (c) => Math.round(c + (255 - c) * (1 - ratio));
+  return `rgb(${mix((n >> 16) & 255)}, ${mix((n >> 8) & 255)}, ${mix(n & 255)})`;
+}
+
 function pipEl(entry) {
   const pip = document.createElement('span');
   pip.className = 'pip';
@@ -85,9 +125,91 @@ function pipEl(entry) {
 // Fill a piece element's inside from its data: a card face when the data
 // is card-shaped, the declared image when there is one, else the label
 // glyph as text (the original rendering).
+// The title for a zone: its label, plus — when the zone holds pieces
+// this viewer may not see (hidden stubs, redacted server-side because
+// they sit in another player's private area) — the count of what is
+// there: "Player 2 — hand (7 cards)". You can always see HOW MANY
+// cards are in someone's hand, never what they are.
+export function zoneTitleText(comp, piecesHere) {
+  const hidden = (piecesHere || []).filter((p) => p && p.hidden).length;
+  if (!hidden) return comp.label;
+  return `${comp.label} (${hidden} card${hidden === 1 ? '' : 's'})`;
+}
+
 export function fillPiece(el, x) {
+  if (x && x.hidden) {
+    // A face-down placeholder: the server redacted this piece for this
+    // viewer (it sits in someone else's private area). Draw the generic
+    // card back — the piece's identity is not in the data, by design.
+    el.classList.add('card');
+    el.classList.add('hidden-card');
+    const frame = document.createElement('div');
+    frame.className = 'back-frame';
+    el.appendChild(frame);
+    return;
+  }
+  if (isPlayingCardData(x)) {
+    el.classList.add('card');
+    el.classList.add('playing-card');
+    // Same precedence as every card face: a declared image is the face.
+    if (x.image) {
+      const img = document.createElement('img');
+      img.className = 'piece-img';
+      img.src = x.image;
+      img.alt = x.label || '';
+      img.draggable = false;
+      el.appendChild(img);
+      return;
+    }
+    // The declared-colour tint applies here too: a pale wash of the
+    // card's own colour (soft rose for a red suit, soft grey for a
+    // black one) behind the face.
+    const tint = lightTint(typeof x.color === 'string' ? x.color : null);
+    if (tint) el.style.setProperty('--card-tint', tint);
+    if (x.color) el.style.color = x.color;
+    const corner = (cls) => {
+      const c = document.createElement('div');
+      c.className = `pc-corner ${cls}`;
+      const r = document.createElement('div');
+      r.className = 'pc-rank';
+      r.textContent = x.rank;
+      const g = document.createElement('div');
+      g.className = 'pc-suit';
+      g.textContent = x.suitGlyph;
+      c.append(r, g);
+      return c;
+    };
+    el.appendChild(corner('tl'));
+    const centre = document.createElement('div');
+    centre.className = 'pc-centre';
+    centre.textContent = x.suitGlyph;
+    el.appendChild(centre);
+    el.appendChild(corner('br'));
+    return;
+  }
   if (isCardData(x)) {
     el.classList.add('card');
+    // A declared image asset is the card's face treatment: it replaces
+    // the generated face (and the tint below) wholesale — a game defines
+    // its assets by declaring an image, and the drawing here is only
+    // the no-image default.
+    if (x.image) {
+      const img = document.createElement('img');
+      img.className = 'piece-img';
+      img.src = x.image;
+      img.alt = x.label || '';
+      img.draggable = false;
+      el.appendChild(img);
+      return;
+    }
+    // No image: the generated face, washed with a light tint of the
+    // colour the card declares (cardColor — for Splendor, the bonus
+    // colour its border already uses), so the colour reads at a glance
+    // across the board. The tint rides in a CSS variable: .piece.card
+    // paints it as the background, and state styles that restyle the
+    // background (the ghost wash) still win the cascade as before.
+    const tint = lightTint(cardColor(x));
+    if (tint) el.style.setProperty('--card-tint', tint);
     const top = document.createElement('div');
     top.className = 'card-top';
     const points = document.createElement('span');
@@ -136,6 +258,54 @@ export function fillPiece(el, x) {
   el.textContent = x ? x.label : '';
 }
 
+// ---------------------------------------------------------------------------
+// Tap-to-drop routing. A drop target's own click handler only ever sees
+// taps that land on the target element itself — but once a zone or cell
+// holds pieces, a tap aimed at it usually lands on a PIECE inside it, and
+// the piece's own click handler swallows the tap (it used to just switch
+// the pick-up to that piece, so a filled area became almost impossible to
+// drop into by tapping). So the builders register every drop target's
+// handler here, and a tapped piece looks UP from itself for the nearest
+// registered target: while something else is in hand, that tap completes
+// the drop into the target — position-less, exactly like a tap on the
+// target's empty area, so the piece arranges in the zone grid as usual.
+// Tapping the in-hand piece itself never routes (it deselects instead,
+// via togglePick), and a tap on a piece inside no drop target keeps the
+// old behaviour of switching the pick-up to that piece. Generic: driven
+// only by DOM containment, never by component or game.
+// ---------------------------------------------------------------------------
+
+const dropTargets = new WeakMap(); // element -> onDrop(drag, event)
+
+export function registerDropTarget(el, onDrop) {
+  if (el && typeof onDrop === 'function') dropTargets.set(el, onDrop);
+}
+
+// The drop handler of the nearest registered drop target at or above
+// `el`, or null when the element sits inside no drop target.
+export function dropTargetFor(el) {
+  for (let node = el; node; node = node.parentElement) {
+    const onDrop = dropTargets.get(node);
+    if (onDrop) return onDrop;
+  }
+  return null;
+}
+
+// The click behaviour shared by table pieces and supply templates:
+// route to the containing drop target while another piece is in hand,
+// otherwise toggle the pick-up (which also deselects the in-hand piece
+// when it is the one tapped).
+function wirePieceTap(el, drag, e) {
+  el.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    if (!e.isPicked(drag) && e.anyPicked()) {
+      const onDrop = dropTargetFor(el);
+      if (onDrop && e.completeTapDrop(onDrop)) return;
+    }
+    e.togglePick(drag);
+  });
+}
+
 // A piece sitting on the table.
 export function pieceEl(piece, env) {
   const e = envWith(env);
@@ -152,10 +322,7 @@ export function pieceEl(piece, env) {
     ev.dataTransfer.setData('text/plain', JSON.stringify(drag));
     ev.dataTransfer.effectAllowed = 'move';
   });
-  el.addEventListener('click', (ev) => {
-    ev.stopPropagation();
-    e.togglePick(drag);
-  });
+  wirePieceTap(el, drag, e);
   return el;
 }
 
@@ -177,10 +344,7 @@ export function supplyPieceEl(supply, env) {
     ev.dataTransfer.setData('text/plain', JSON.stringify(drag));
     ev.dataTransfer.effectAllowed = 'copy';
   });
-  el.addEventListener('click', (ev) => {
-    ev.stopPropagation();
-    e.togglePick(drag);
-  });
+  wirePieceTap(el, drag, e);
   return el;
 }
 
@@ -238,7 +402,10 @@ export function supplyRowEl(supply, env) {
   row.appendChild(label);
   if (supply.remaining > 0) row.appendChild(supplyPieceEl(supply, e));
   const onDrop = e.supplyDrop(supply);
-  if (onDrop) e.wireDrop(row, onDrop);
+  if (onDrop) {
+    e.wireDrop(row, onDrop);
+    registerDropTarget(row, onDrop);
+  }
   return row;
 }
 
@@ -265,7 +432,10 @@ export function gridComponentEl(comp, view, env) {
     for (const ghost of view.ghostsAt(comp.id, idx)) cell.appendChild(ghostPieceEl(ghost));
     for (const ghost of view.removedAt(comp.id, idx)) cell.appendChild(ghostPieceEl(ghost, true));
     const onDrop = e.gridDrop(comp, idx);
-    if (onDrop) e.wireDrop(cell, onDrop);
+    if (onDrop) {
+      e.wireDrop(cell, onDrop);
+      registerDropTarget(cell, onDrop);
+    }
     grid.appendChild(cell);
   }
   wrap.appendChild(grid);
@@ -315,16 +485,25 @@ export function tightCardLayout(count, maxW) {
   return { count: n, step, width, height: CARD_PAD * 2 + CARD_H };
 }
 
+// A piece sits at a placed spot in a zone only when its location carries
+// BOTH in-zone fractions. A location naming just the component (or a lone
+// fraction) is a piece that arrived without a spot — a tap-to-place drop,
+// or a token taken into a pool.
+export function hasZonePosition(piece) {
+  const loc = (piece && piece.location) || {};
+  return typeof loc.x === 'number' && typeof loc.y === 'number';
+}
+
 export function zoneComponentEl(comp, view, env, opts) {
   const e = envWith(env);
   const wrap = document.createElement('div');
   const title = document.createElement('div');
   title.className = 'component-title';
-  title.textContent = comp.label;
   wrap.appendChild(title);
   const zone = document.createElement('div');
   zone.className = 'zone';
   const pieces = view.piecesAt(comp.id);
+  title.textContent = zoneTitleText(comp, pieces);
   const ghosts = view.ghostsAt(comp.id);
   const removed = view.removedAt(comp.id);
   const allItems = [...pieces, ...ghosts.map((g) => g.piece), ...removed.map((g) => g.piece)];
@@ -350,33 +529,54 @@ export function zoneComponentEl(comp, view, env, opts) {
       place(ghostPieceEl(ghost, true), indexById.has(ghost.piece.id) ? indexById.get(ghost.piece.id) : next++);
     }
     const onDrop = e.zoneDrop(comp, zone);
-    if (onDrop) e.wireDrop(zone, onDrop);
+    if (onDrop) {
+      e.wireDrop(zone, onDrop);
+      registerDropTarget(zone, onDrop);
+    }
     wrap.appendChild(zone);
     return wrap;
   }
-  pieces.forEach((piece, i) => {
-    const el = pieceEl(piece, e);
-    const x = typeof piece.location.x === 'number' ? piece.location.x : 0.08 + (i % 5) * 0.18;
-    const y = typeof piece.location.y === 'number' ? piece.location.y : 0.12 + Math.floor(i / 5) * 0.3;
-    el.style.left = `${Math.min(0.92, x) * 100}%`;
-    el.style.top = `${Math.min(0.8, y) * 100}%`;
+  // Pieces carrying their own in-zone position keep it exactly — dealt
+  // cards and nobles are spread this way, and a piece dropped at a chosen
+  // spot stays there. Everything else — pieces that arrived without a
+  // spot — flows into a wrapping grid inside the zone (the .zone-grid
+  // element; style.css gives it flex rows that wrap within the zone), so
+  // a handful of pieces reads as a neat arrangement instead of a pile on
+  // one fallback spot. Ghosts of pending GM turns follow the same rule,
+  // so a pending take into a pool previews in the grid where approval
+  // would leave it. Generic: driven only by whether a position is
+  // present, never by component or game.
+  const flow = [];
+  const placeAbsolute = (el, piece) => {
+    el.style.left = `${Math.min(0.92, piece.location.x) * 100}%`;
+    el.style.top = `${Math.min(0.8, piece.location.y) * 100}%`;
     zone.appendChild(el);
+  };
+  pieces.forEach((piece) => {
+    const el = pieceEl(piece, e);
+    if (hasZonePosition(piece)) placeAbsolute(el, piece);
+    else flow.push(el);
   });
   const zoneGhosts = [
     ...ghosts.map((g) => ({ ghost: g, removed: false })),
     ...removed.map((g) => ({ ghost: g, removed: true })),
   ];
-  zoneGhosts.forEach(({ ghost, removed }, i) => {
-    const el = ghostPieceEl(ghost, removed);
-    const loc = ghost.piece.location;
-    const x = typeof loc.x === 'number' ? loc.x : 0.08 + ((pieces.length + i) % 5) * 0.18;
-    const y = typeof loc.y === 'number' ? loc.y : 0.12 + Math.floor((pieces.length + i) / 5) * 0.3;
-    el.style.left = `${Math.min(0.92, x) * 100}%`;
-    el.style.top = `${Math.min(0.8, y) * 100}%`;
-    zone.appendChild(el);
+  zoneGhosts.forEach(({ ghost, removed: wasRemoved }) => {
+    const el = ghostPieceEl(ghost, wasRemoved);
+    if (hasZonePosition(ghost.piece)) placeAbsolute(el, ghost.piece);
+    else flow.push(el);
   });
+  if (flow.length) {
+    const grid = document.createElement('div');
+    grid.className = 'zone-grid';
+    for (const el of flow) grid.appendChild(el);
+    zone.appendChild(grid);
+  }
   const onDrop = e.zoneDrop(comp, zone);
-  if (onDrop) e.wireDrop(zone, onDrop);
+  if (onDrop) {
+    e.wireDrop(zone, onDrop);
+    registerDropTarget(zone, onDrop);
+  }
   wrap.appendChild(zone);
   return wrap;
 }

@@ -21,8 +21,72 @@ button {
 button:hover:not(:disabled) { background: #eee; }
 button:disabled { opacity: .45; cursor: default; }
 .table-id { font-family: ui-monospace, monospace; font-weight: 600; }
+
+/* Header row + hamburger menu. The menu carries what used to eat the
+   header: creating a game (its own page), the gallery, and the list of
+   tables in progress. */
+.header-row { display: flex; align-items: center; gap: .6rem; }
+.header-row h1 { margin: 0; }
+.menu-btn {
+  font-size: 1.15rem; line-height: 1; padding: .35rem .6rem;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+  cursor: pointer;
+}
+.menu {
+  margin: .6rem 0 0; padding: .5rem; max-width: 420px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .18);
+}
+.menu-item {
+  display: block; padding: .45rem .6rem; border-radius: 6px;
+  color: var(--ink); text-decoration: none; font-weight: 600;
+}
+.menu-item:hover { background: var(--panel-2); }
+.menu-section {
+  margin: .5rem .6rem .25rem; font-size: .78rem; font-weight: 700;
+  text-transform: uppercase; letter-spacing: .06em; color: var(--muted);
+}
+.menu-table {
+  display: block; padding: .4rem .6rem; border-radius: 6px;
+  color: var(--ink); text-decoration: none;
+}
+.menu-table:hover { background: var(--panel-2); }
+.menu-table-title { display: block; font-weight: 600; }
+.menu-table-detail { display: block; font-size: .85rem; color: var(--muted); }
+
+/* The create and name pages are single-column forms — keep them at a
+   reading width even where the table page goes wide. */
+.create-page { max-width: 720px; }
 .hint { color: #666; font-size: .85rem; }
 .message { color: #b3261e; min-height: 1.2em; font-size: .9rem; }
+
+/* End-turn toasts (open tables): a transient, non-blocking heads-up when
+   another player signals they are done ("Tyler ended their turn").
+   Fixed top-right, stacked, pointer-transparent — it never takes focus
+   and never blocks a move — and fades itself away after a few seconds. */
+.toasts {
+  position: fixed;
+  top: 1rem;
+  right: 1rem;
+  z-index: 80;
+  display: flex;
+  flex-direction: column;
+  gap: .5rem;
+  max-width: min(320px, calc(100vw - 2rem));
+  pointer-events: none;
+}
+.toast {
+  background: #fff;
+  border: 1px solid #ddd;
+  border-radius: 10px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .18);
+  padding: .6rem .9rem;
+  font-weight: 600;
+  opacity: 0;
+  transform: translateY(-6px);
+  transition: opacity .3s ease, transform .3s ease;
+}
+.toast.show { opacity: 1; transform: none; }
 
 main { display: flex; gap: 1.5rem; align-items: flex-start; flex-wrap: wrap; }
 .board-column { flex: 1 1 340px; }
@@ -31,10 +95,10 @@ main { display: flex; gap: 1.5rem; align-items: flex-start; flex-wrap: wrap; }
   background: #fff;
   border: 1px solid #ddd;
   border-radius: 10px;
-  padding: .8rem 1rem;
+  padding: .7rem .9rem;
 }
 .panel-block h2 { margin: 0 0 .5rem; font-size: 1rem; }
-.component-title { font-weight: 600; font-size: .9rem; color: #555; margin: 1rem 0 .3rem; }
+.component-title { font-weight: 600; font-size: .95rem; color: #444; margin: .7rem 0 .25rem; }
 
 /* Board (grid component) */
 .board {
@@ -66,20 +130,41 @@ main { display: flex; gap: 1.5rem; align-items: flex-start; flex-wrap: wrap; }
 .zone.drop-target { border-color: #2e7d32; background: #e8f5e9; }
 .zone .piece { position: absolute; }
 
+/* Zone auto-arrangement: pieces that arrive in a zone without a placed
+   position of their own flow into this grid — flex rows wrapping within
+   the zone — instead of piling onto one fallback spot. The grid is
+   pointer-transparent except on the pieces themselves, so positioned
+   pieces stay clickable and drops still land on the zone; ghost pieces
+   inside it keep their pointer-events: none (they must never take a
+   tap — see .piece.ghost below). */
+.zone-grid {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  align-items: flex-start;
+  gap: 5px;
+  padding: 5px;
+  pointer-events: none;
+}
+.zone .zone-grid .piece { position: static; pointer-events: auto; }
+.zone .zone-grid .piece.ghost { pointer-events: none; }
+
 /* Supplies + pieces */
 .supply {
   display: flex;
   align-items: center;
   gap: .5rem;
-  margin-top: .8rem;
-  padding: .5rem;
+  margin-top: .6rem;
+  padding: .4rem .5rem;
   background: #fff;
   border: 1px dashed #aaa;
   border-radius: 10px;
   min-height: 64px;
 }
 .supply.drop-target { border-color: #2e7d32; background: #e8f5e9; }
-.supply .supply-label { font-size: .85rem; color: #555; min-width: 7.5rem; }
+.supply .supply-label { font-size: .93rem; font-weight: 600; color: #444; min-width: 7.5rem; }
 .piece {
   width: 48px; height: 48px;
   border-radius: 50%;
@@ -117,7 +202,10 @@ main { display: flex; gap: 1.5rem; align-items: flex-start; flex-wrap: wrap; }
 .piece.card {
   width: 86px; height: 116px;
   border-radius: 10px;
-  background: #fffef9;
+  /* The face background is the light tint of the colour the card
+     declares (--card-tint, set by the renderer from the declared
+     colour); cards declaring no colour keep the plain warm white. */
+  background: var(--card-tint, #fffef9);
   flex-direction: column;
   justify-content: space-between;
   align-items: stretch;
@@ -127,17 +215,37 @@ main { display: flex; gap: 1.5rem; align-items: flex-start; flex-wrap: wrap; }
   cursor: grab;
 }
 .card-top { display: flex; justify-content: space-between; align-items: flex-start; min-height: 24px; }
-.card-points { font-size: 1.2rem; font-weight: 800; line-height: 1; color: #333; }
+/* A face-down card: the placeholder for a piece in another player's
+   private area, redacted server-side. A generic card back — deep red
+   lattice with a pale inner frame (the drawn counterpart of the deck's
+   back asset). No text: there is nothing to read, by design. */
+.piece.hidden-card {
+  background: repeating-linear-gradient(45deg, #7a1f2b 0 6px, #671a24 6px 12px);
+  border: 2px solid #e8d9bd;
+}
+.back-frame { flex: 1; border: 1.5px solid rgba(243, 226, 199, .75); border-radius: 6px; }
+/* Playing cards (the classic deck): rank + suit glyph in the top-left
+   and (rotated) bottom-right corners, the glyph large in the centre —
+   all drawn from the prototype's declared rank/suitGlyph, in its
+   declared colour, over the same declared-colour tint as any card. */
+.piece.playing-card { position: relative; align-items: center; justify-content: center; }
+.pc-corner { position: absolute; display: flex; flex-direction: column; align-items: center; line-height: 1.05; }
+.pc-corner.tl { top: 4px; left: 5px; }
+.pc-corner.br { bottom: 4px; right: 5px; transform: rotate(180deg); }
+.pc-rank { font-size: .8rem; font-weight: 800; }
+.pc-suit { font-size: .74rem; }
+.pc-centre { font-size: 2.1rem; line-height: 1; }
+.card-points { font-size: 1.2rem; font-weight: 800; line-height: 1; color: #222; }
 .card-bonus { width: 23px; height: 23px; pointer-events: none; }
 .card-bonus-dot { width: 16px; height: 16px; border-radius: 50%; border: 1.5px solid #666; margin-top: 2px; }
-.card-name { font-size: .6rem; color: #666; text-align: center; line-height: 1.15; }
+.card-name { font-size: .68rem; color: #555; text-align: center; line-height: 1.15; }
 .card-cost { display: flex; gap: 4px; flex-wrap: wrap; align-items: center; }
 .pip {
   position: relative;
   width: 20px; height: 20px;
   border-radius: 50%;
   display: inline-flex; align-items: center; justify-content: center;
-  font-size: .68rem; font-weight: 800; color: #fff;
+  font-size: .72rem; font-weight: 800; color: #fff;
   text-shadow: 0 0 3px rgba(0,0,0,.55);
 }
 .pip img { width: 100%; height: 100%; pointer-events: none; }
@@ -146,7 +254,7 @@ main { display: flex; gap: 1.5rem; align-items: flex-start; flex-wrap: wrap; }
   min-width: 14px; height: 14px;
   border-radius: 7px;
   background: #222; color: #fff;
-  font-size: .6rem; font-weight: 800; line-height: 14px; text-align: center;
+  font-size: .66rem; font-weight: 800; line-height: 14px; text-align: center;
   padding: 0 2px;
   text-shadow: none;
 }
@@ -219,11 +327,11 @@ main { display: flex; gap: 1.5rem; align-items: flex-start; flex-wrap: wrap; }
   padding: 3px 5px;
 }
 .board-controls button { padding: .15rem .55rem; font-size: .95rem; line-height: 1.25; }
-.board-zoom-level { font-size: .8rem; color: #555; min-width: 2.6rem; text-align: center; }
+.board-zoom-level { font-size: .85rem; color: #444; min-width: 2.6rem; text-align: center; }
 .board-slot { position: absolute; padding: 3px; }
 .board-slot > * { height: 100%; }
 .board-slot > div { display: flex; flex-direction: column; }
-.board-slot .component-title { margin: 0 0 2px; font-size: .78rem; }
+.board-slot .component-title { margin: 0 0 2px; font-size: .86rem; color: #444; }
 .board-slot .zone { flex: 1; height: auto; min-height: 0; }
 /* Tight card zones: render.js sizes the frame to hug its cards (a single
    row/fan at card size, inside the declared slot), so the frame must not
@@ -243,6 +351,20 @@ main { display: flex; gap: 1.5rem; align-items: flex-start; flex-wrap: wrap; }
 .board-slot .supply .supply-label { min-width: 0; text-align: center; }
 @media (max-width: 640px) {
   .board-viewport { height: 62vh; }
+}
+
+/* Wide screens: the table page stops being a centred phone-width
+   column. The board takes all the width and height it can get; the
+   side panel (counters, controls, moves) sits alongside at a fixed
+   sensible width, and fit-to-view fits into that larger viewport.
+   Below this breakpoint — phones included — the layout is exactly as
+   it always was. */
+@media (min-width: 1100px) {
+  body { max-width: none; padding: 1rem 1.5rem 2rem; }
+  main { flex-wrap: nowrap; align-items: flex-start; }
+  .board-column { flex: 1 1 auto; min-width: 0; }
+  .side-panel { flex: 0 0 360px; }
+  .board-viewport { height: calc(100vh - 210px); max-height: none; }
 }
 
 /* Seats, markers, counters */

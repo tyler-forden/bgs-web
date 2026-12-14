@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Choose your name — Board Game Sandbox</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>🎲 Board Game Sandbox</h1>
+</header>
+
+<main class="create-page">
+  <section class="panel-block">
+    <h2>Choose your name</h2>
+    <p class="hint">This is how the other players and the GM will know you
+       at the table. It's kept on this device — no account, no password.</p>
+    <form id="name-form" class="table-bar">
+      <label>Your name
+        <input id="name-input" type="text" placeholder="e.g. Janelle" autocomplete="off">
+      </label>
+      <button id="name-submit" type="submit">Continue</button>
+    </form>
+    <p id="message" class="message"></p>
+  </section>
+</main>
+
+<script type="module" src="name.js"></script>
+</body>
+</html>

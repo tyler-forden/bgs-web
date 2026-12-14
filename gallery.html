@@ -12,6 +12,18 @@
   .gallery-item h3 { margin: 0 0 .15rem; font-size: 1.05rem; }
   .gallery-note { color: #666; font-size: .88rem; margin: 0 0 .5rem; max-width: 34rem; }
   .gallery-single { width: 96px; height: 96px; }
+  /* One tab per game, plus the generic components. The tab bar and the
+     panels are built by gallery.js; only their look lives here. */
+  .gallery-tabs { display: flex; gap: .5rem; margin: 0 0 1.2rem; flex-wrap: wrap; }
+  .gallery-tabs button {
+    font: inherit; font-weight: 600;
+    padding: .45rem .9rem;
+    background: #fff; color: #222;
+    border: 1px solid #ddd; border-radius: 999px;
+    cursor: pointer;
+  }
+  .gallery-tabs button.active { background: #222; color: #fff; border-color: #222; }
+  .gallery-panel[hidden] { display: none; }
 </style>
 </head>
 <body>
@@ -24,6 +36,7 @@
      <a href="/">Back to the tables</a></p>
 </header>
 
+<nav id="gallery-tabs" class="gallery-tabs" aria-label="Gallery sections"></nav>
 <div id="gallery"></div>
 
 <script type="module" src="gallery.js"></script>

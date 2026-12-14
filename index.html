@@ -8,36 +8,29 @@
 </head>
 <body>
 <header>
-  <h1>🎲 Board Game Sandbox</h1>
+  <div class="header-row">
+    <button id="menu-btn" class="menu-btn" aria-label="Menu" aria-haspopup="true">☰</button>
+    <h1>🎲 Board Game Sandbox</h1>
+  </div>
+  <nav id="menu" class="menu" hidden>
+    <a class="menu-item" href="/create.html">➕ New game</a>
+    <a class="menu-item" href="/gallery.html">Component gallery</a>
+    <div class="menu-section">Tables in progress</div>
+    <div id="menu-tables"></div>
+  </nav>
   <div class="table-bar">
     <label>Username
       <input id="username" type="text" placeholder="e.g. tyler" autocomplete="off">
     </label>
-    <label>Setup
-      <select id="setup-picker"></select>
-    </label>
-    <button id="create-table">New table</button>
     <span class="join">
       <input id="join-id" type="text" placeholder="table id (e.g. t-abc123)" autocomplete="off">
       <button id="join-table">Join table</button>
     </span>
     <span id="table-id-label" class="table-id"></span>
   </div>
-  <div class="gm-create">
-    <label><input id="gm-checkbox" type="checkbox"> GM-run table</label>
-    <div id="gm-fields" hidden>
-      <label>GM username
-        <input id="gm-username" type="text" placeholder="e.g. Muse" autocomplete="off">
-      </label>
-      <label class="brief-label">Game brief — which game, the rules that matter, house rules, what the GM is responsible for
-        <textarea id="gm-brief" rows="4" placeholder="The selected setup's default brief appears here — edit it for this table if you like."></textarea>
-      </label>
-    </div>
-  </div>
   <p class="hint">A generic table: anyone can move anything — the ledger records who did it,
      and the GM (human or AI) interprets what the movements mean for the game being played.
-     Two windows = two players; usernames are unique per table — no accounts, no passwords.
-     <a href="/gallery.html">Component gallery</a></p>
+     Two windows = two players; usernames are unique per table — no accounts, no passwords.</p>
 </header>
 
 <main id="table-area" hidden>
@@ -56,6 +49,9 @@
       <div class="actions">
         <button id="pass-turn">Pass turn</button>
         <button id="end-turn">End turn</button>
+        <button id="draft-undo" hidden>↩ Undo draft</button>
+        <button id="draft-redo" hidden>↪ Redo draft</button>
+        <button id="discard-draft" hidden>Discard draft</button>
         <button id="undo-turn">Undo last turn</button>
       </div>
       <p id="message" class="message"></p>
@@ -91,6 +87,8 @@
 </main>
 
 <p id="no-table" class="hint">Create a table or join one with its id to begin.</p>
+
+<div id="toasts" class="toasts" aria-live="polite"></div>
 
 <script type="module" src="app.js"></script>
 </body>
