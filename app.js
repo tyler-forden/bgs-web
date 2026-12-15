@@ -35,6 +35,9 @@ import {
 import {
   FAST_POLL_MS,
   pollIntervalMs,
+  pollWaitMs,
+  streakGrows,
+  shouldPollOnReturn,
   hasSubmittedTurnAwaiting,
   mergeLedgerEntries,
   endTurnToasts,
@@ -77,7 +80,11 @@ let summary = null; // latest state summary from the server
 let entries = []; // latest ledger entries from the server
 let pendingEntries = []; // pending/rejected entries visible to me (GM tables)
 let lastSeq = -1; // last action seq seen
+let lastEventCount = -1; // eventCount of the state held (the sync version)
 let lastPendingVersion = 0; // server counter for pending changes (GM tables)
+let noChangeStreak = 0; // consecutive no-change polls (drives the backoff)
+let lastPointerAt = 0; // ms of the last pointer activity on the page (0 = none yet)
+let lastPollAt = 0; // ms when the last poll actually ran (0 = none yet)
 let pickedUp = null; // { kind:'piece', pieceId } | { kind:'spawn', supplyId }
 let pollTimer = null;
 // Optimistic moves (open tables + the GM's own moves): actions applied
@@ -241,7 +248,10 @@ function openTable(id) {
   playedEntrySeqs = new Set();
   tableId = id;
   lastSeq = -1;
+  lastEventCount = -1;
   lastPendingVersion = 0;
+  noChangeStreak = 0;
+  lastPollAt = 0;
   summary = null;
   entries = [];
   pendingEntries = [];
@@ -263,17 +273,35 @@ function openTable(id) {
 }
 
 // ---------------------------------------------------------------------------
-// Polling — "actions since N", adaptive cadence, incremental ledger
+// Polling — one combined sync read, adaptive cadence, no-change backoff
 // ---------------------------------------------------------------------------
 // The cadence follows what can actually change for this viewer (the pure
 // rules live in web/polling.js): at a GM table on my own turn, slow —
 // other players' turns are invisible until the GM approves them, so the
 // public table cannot change under me; while I am waiting on anyone else
-// (their move, the GM's ruling), fast; open tables always fast. poll()
-// reschedules itself after every run with the interval the CURRENT
-// situation calls for, so when the turn marker moves to me the cadence
-// adapts on the next cycle. My own actions still refresh immediately
-// (act() calls poll() directly, which also resets the timer).
+// (their move, the GM's ruling), fast; open tables always fast. On top
+// of that, consecutive NO-CHANGE polls back off (×1.5 per quiet poll,
+// capped at 30s) — but only while the page is IDLE: a viewer who is
+// actively moving the pointer over the page is engaged, their cadence
+// stays at the base interval and their streak does not grow (Tyler,
+// 15 Dec 2026 — the stretch is for a page nobody is looking at). A
+// hidden tab pauses polling outright. Returning to the page — tab
+// visible again, window refocused, or the pointer coming back after a
+// quiet spell — polls immediately and resets the backoff when the last
+// poll is more than a few seconds old, rather than waiting out a
+// stretched interval. poll() reschedules itself after every run with
+// the interval the CURRENT situation calls for, so when the turn
+// marker moves to me the cadence adapts on the next cycle. My own
+// actions still refresh immediately (act() calls poll() directly,
+// which also resets the timer).
+//
+// The poll itself is ONE request: GET /sync carries the version of the
+// state I hold (its eventCount, plus the pending version — a submission
+// moves only the latter), and the server answers {changed:false} from
+// the table's D1 stamp without waking the table's object at all, or a
+// single payload with the state, the ledger delta and the new actions.
+// A no-change answer costs no state download and — the board DOM is
+// rebuilt wholesale by render() — no re-render.
 
 function currentPollInterval() {
   if (!summary) return FAST_POLL_MS;
@@ -286,28 +314,73 @@ function currentPollInterval() {
   });
 }
 
+// How long the pointer has been quiet on this page (Infinity when it
+// has never moved here). The engagement input to the cadence rules.
+function pointerIdleMs() {
+  return lastPointerAt ? Date.now() - lastPointerAt : Infinity;
+}
+
 function schedulePoll() {
   if (pollTimer) clearTimeout(pollTimer);
   pollTimer = null;
   if (!tableId) return;
-  pollTimer = setTimeout(() => poll().catch(() => {}), currentPollInterval());
+  if (document.hidden) return; // paused while hidden; returning re-polls
+  pollTimer = setTimeout(
+    () => poll().catch(() => {}),
+    pollWaitMs(currentPollInterval(), noChangeStreak, pointerIdleMs())
+  );
 }
 
-// Download the current state and the ledger page (incremental, or the
-// full ledger when history was rewritten) and adopt them.
-async function fetchStateAndLedger(prevSeq, fullLedger) {
-  const as = username ? `&as=${encodeURIComponent(username)}` : '';
-  const asOnly = username ? `?as=${encodeURIComponent(username)}` : '';
-  summary = await api('GET', `/api/tables/${tableId}${asOnly}`);
-  const ledger = fullLedger
-    ? await api('GET', `/api/tables/${tableId}/ledger${asOnly}`)
-    : await api('GET', `/api/tables/${tableId}/ledger?since=${prevSeq}${as}`);
-  entries = fullLedger ? ledger.entries : mergeLedgerEntries(entries, ledger.entries);
-  pendingEntries = ledger.pending || [];
+// Returning to the page: if the last poll is more than a few seconds
+// old, poll right away and reset the backoff — never wait out a
+// stretched interval with fresh eyes on the board. If a poll ran just
+// now, simply re-arm the timer (a hidden tab disarmed it).
+function pollOnReturn() {
+  if (!tableId || document.hidden) return;
+  if (!shouldPollOnReturn(Date.now(), lastPollAt)) {
+    schedulePoll();
+    return;
+  }
+  noChangeStreak = 0;
+  poll().catch(() => {});
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) pollOnReturn();
+});
+document.addEventListener('focus', pollOnReturn);
+if (typeof window !== 'undefined' && window.addEventListener) {
+  window.addEventListener('focus', pollOnReturn);
+}
+
+// Pointer activity, throttled to one write per 250ms so a pointermove
+// storm costs nothing: the timestamp is the engagement signal for the
+// cadence rules, and activity after a quiet spell is itself a return —
+// it re-polls promptly under the same few-seconds rule. Listeners sit
+// on document (the real page) and on body (events bubble through body
+// on their way up; the write is idempotent, so hearing it twice is
+// harmless).
+let lastPointerWrite = 0;
+function notePointerActivity() {
+  const now = Date.now();
+  if (now - lastPointerWrite < 250) return;
+  lastPointerWrite = now;
+  lastPointerAt = now;
+  pollOnReturn();
+}
+for (const target of [document, document.body]) {
+  if (!target || !target.addEventListener) continue;
+  target.addEventListener('pointermove', notePointerActivity);
+  target.addEventListener('pointerdown', notePointerActivity);
+  target.addEventListener('click', notePointerActivity);
 }
 
 async function poll(opts = {}) {
   if (!tableId) return;
+  // A hidden tab does not poll (the timer is not even armed); becoming
+  // visible again fires a poll immediately via the listener above. A
+  // FORCED poll (the failure resync) always runs.
+  if (!opts.force && document.hidden) return;
   try {
     // While my own optimistic moves are unconfirmed, a background poll
     // must not swap the state out from under them — each move's own
@@ -315,33 +388,35 @@ async function poll(opts = {}) {
     // optimistic state or falls back to a full refresh. A FORCED poll
     // (the failure resync) always runs and always downloads in full.
     if (!opts.force && unacked.length > 0) return;
-    // Reads name the reader (?as=): on a GM table that decides which pending
-    // entries I can see (my own, or all of them if I am the GM). Pending
-    // changes bump pendingVersion without touching the public action feed, so
-    // watch for that too.
-    const as = username ? `&as=${encodeURIComponent(username)}` : '';
+    // Reads name the reader (?user=): on a GM table that decides which
+    // pending entries I can see (my own, or all of them if I am the GM).
+    const user = username ? `&user=${encodeURIComponent(username)}` : '';
     const prevSeq = lastSeq;
-    const { events, latest, pendingVersion } = await api(
+    lastPollAt = Date.now();
+    // A forced poll asks for everything (since=-1): the server returns
+    // the full ledger and the client replaces what it holds.
+    const sync = await api(
       'GET',
-      `/api/tables/${tableId}/events?since=${prevSeq}${as}`
+      `/api/tables/${tableId}/sync?since=${opts.force ? -1 : lastEventCount}&pv=${lastPendingVersion}${user}`
     );
-    // An undo drops entries and rewinds the global action counter, so the
-    // feed's latest seq REGRESSES below the seq we have already seen.
-    // History has been rewritten: the incremental ledger merge cannot be
-    // trusted, and the state has been restored to an earlier snapshot —
-    // treat it as a change and fall back to a full ledger fetch.
-    const regressed = latest < prevSeq;
-    const changed =
-      opts.force ||
-      regressed || events.length > 0 || !summary || pendingVersion !== lastPendingVersion;
-    // A no-op poll costs nothing: no state fetch, no ledger fetch, and —
-    // the board DOM is rebuilt wholesale by render() — no re-render.
-    if (!changed) return;
-    // The ledger downloads incrementally: only the entries that changed
-    // since our action watermark (plus the always-current final entry),
-    // merged over the ones we already hold. Undo (and a forced resync)
-    // is the exception: the full ledger replaces what we hold.
-    await fetchStateAndLedger(prevSeq, regressed || !!opts.force);
+    if (!sync.changed) {
+      // Nothing the page renders has moved: no download, no render —
+      // just a longer wait next time. An ENGAGED viewer (pointer
+      // active on the page) does not grow the streak: the stretch is
+      // an idle-page behaviour only.
+      if (streakGrows(pointerIdleMs())) noChangeStreak++;
+      return;
+    }
+    // An undo drops entries and rewinds the global action counter, so
+    // the feed's latest seq REGRESSES below the seq we have already
+    // seen. History has been rewritten: the incremental ledger merge
+    // cannot be trusted (the server also flags the payload fullLedger),
+    // and the state has been restored to an earlier snapshot.
+    const regressed = sync.latest < prevSeq;
+    const fullLedger = regressed || !!opts.force || !!sync.fullLedger;
+    summary = sync.state;
+    entries = fullLedger ? sync.entries : mergeLedgerEntries(entries, sync.entries);
+    pendingEntries = sync.pending || [];
     // The watermarks commit ONLY once the state and ledger are safely
     // in. Committing them first (the old order) made any failed fetch —
     // a 500 from the server, a connection dropped while the tab was
@@ -351,11 +426,14 @@ async function poll(opts = {}) {
     // could never re-deliver the skipped entries. The viewer sat on a
     // stale board until a manual refresh (live incident, 15 Dec 2026:
     // the final turn of a Splendor game never reached one player's
-    // screen while the table's writes were 500ing). With the commit
-    // after the fetch, a failed poll simply retries the same changes
-    // on the next cycle.
-    lastSeq = latest;
-    lastPendingVersion = pendingVersion;
+    // screen while the table's writes were 500ing). The sync read is a
+    // single request, so the failure mode is now all-or-nothing: a
+    // failed poll changes no watermark and retries the same changes on
+    // the next cycle.
+    lastSeq = sync.latest;
+    lastEventCount = sync.state.eventCount;
+    lastPendingVersion = sync.pendingVersion;
+    noChangeStreak = 0;
     if (opts.force) unacked = [];
     // Turn playback bookkeeping (web/playback.js): the first load
     // establishes the baseline — everything already on the table is
@@ -374,7 +452,7 @@ async function poll(opts = {}) {
     }
     maybeLoadDraft();
     render();
-    notifyEndTurnSignals(events, prevSeq);
+    notifyEndTurnSignals(sync.events || [], prevSeq);
     maybeStartPlayback();
   } finally {
     schedulePoll();
@@ -808,6 +886,9 @@ async function reconcileOptimistic() {
   const decision = reconcileDecision({ events, latest, prevSeq, unacked });
   if (decision.confirmed) {
     lastSeq = latest;
+    // eventCount is exactly the number of ledger actions (the engine's
+    // invariant), so the feed's latest pins the sync version too.
+    lastEventCount = latest + 1;
     const confirmed = new Set(decision.confirmedKeys);
     unacked = unacked.filter((u) => !confirmed.has(u.key));
     if (pendingVersion !== lastPendingVersion) {
@@ -1044,6 +1125,10 @@ async function submitDraft() {
       `/api/tables/${tableId}/events?since=${prevSeq}${as}`
     );
     lastSeq = latest;
+    // eventCount is exactly the number of ledger actions (the engine's
+    // invariant), so the feed's latest pins the sync version too — the
+    // submission's ledger note is already counted in it.
+    lastEventCount = latest + 1;
     lastPendingVersion = pendingVersion;
     const ledger = await api(
       'GET',

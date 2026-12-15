@@ -18,6 +18,64 @@
 export const FAST_POLL_MS = 3000;
 export const SLOW_POLL_MS = 30000;
 
+// The no-change backoff cap: however quiet a table gets, a poll at
+// least this often keeps the page honest (and bounds how stale the
+// board can be if a change signal is ever missed).
+export const MAX_POLL_MS = 30000;
+
+// Light backoff over the situation interval (15 Dec 2026): each
+// CONSECUTIVE no-change poll stretches the next wait by ×1.5, capped
+// at MAX_POLL_MS — a quiet table drifts from 3s toward 30s instead of
+// hammering the server all evening, and an idle GM-table page (base
+// already 30s) simply stays there. The streak is the caller's state:
+// any change, own action or turn change resets it to 0, which snaps
+// the interval straight back to the situation's base.
+export function pollBackoffMs(baseMs, noChangeStreak) {
+  const base = baseMs > 0 ? baseMs : FAST_POLL_MS;
+  let ms = base;
+  const streak = noChangeStreak > 0 ? Math.floor(noChangeStreak) : 0;
+  for (let i = 0; i < streak && ms < MAX_POLL_MS; i++) {
+    ms = Math.min(MAX_POLL_MS, Math.ceil(ms * 1.5));
+  }
+  return Math.min(ms, MAX_POLL_MS);
+}
+
+// Pointer engagement (Tyler, 15 Dec 2026 — refining the backoff): the
+// ×1.5 stretch is an IDLE-page behaviour. A player who is actively
+// moving the pointer over the page is engaged: their cadence stays at
+// the situation's base interval and their no-change streak does not
+// grow. Only once the pointer has been quiet for ACTIVE_WINDOW_MS
+// does the stretch toward the 30s cap proceed.
+export const ACTIVE_WINDOW_MS = 10000;
+
+// The wait before the next poll, given how long the pointer has been
+// quiet (ms; null/Infinity = no activity ever). Engaged → the base
+// interval, untouched by the streak. Idle → the backoff over the base.
+export function pollWaitMs(baseMs, noChangeStreak, msSincePointerActivity) {
+  const base = baseMs > 0 ? baseMs : FAST_POLL_MS;
+  if (msSincePointerActivity != null && msSincePointerActivity <= ACTIVE_WINDOW_MS) {
+    return base;
+  }
+  return pollBackoffMs(baseMs, noChangeStreak);
+}
+
+// Whether a no-change answer grows the streak: only an idle viewer's
+// quiet polls count toward the stretch.
+export function streakGrows(msSincePointerActivity) {
+  return msSincePointerActivity == null || msSincePointerActivity > ACTIVE_WINDOW_MS;
+}
+
+// Returning to the page — the tab visible again, the window refocused,
+// or the pointer coming back after a quiet spell: if the last poll is
+// at least this old, poll IMMEDIATELY (and reset the backoff) instead
+// of waiting out whatever stretched interval was armed.
+export const RETURN_POLL_AFTER_MS = 3000;
+
+export function shouldPollOnReturn(nowMs, lastPollAtMs) {
+  if (!lastPollAtMs) return true;
+  return nowMs - lastPollAtMs >= RETURN_POLL_AFTER_MS;
+}
+
 // view = {
 //   gmMode,          // is this a GM-run table?
 //   gmUsername,      // the GM's username (GM tables)

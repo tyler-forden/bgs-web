@@ -251,6 +251,17 @@ main { display: flex; gap: 1.5rem; align-items: flex-start; flex-wrap: wrap; }
 }
 .zone.drop-target { border-color: #2e7d32; background: #e8f5e9; }
 .zone .piece { position: absolute; }
+/* A face-up playing card in a zone must keep that absolute placement:
+   `.piece.playing-card { position: relative }` (the card-face corner
+   anchor, further down) ties this rule on specificity (0,2,0) and wins
+   on source order, which dropped zone cards back into normal flow ON
+   TOP of the tight fan's inline left/top — card 2 of a bid zone sat a
+   full card-height too low, card 3 clipped out entirely (Tyler's
+   Ninety-nine bid cards, 15 Dec 2026). This rule (0,3,0) restores the
+   fan; inside the flow grid the (0,4,0) `.zone .zone-grid
+   .piece.playing-card` rule still wins, so hand zones keep their
+   intended relative anchoring. Pinned by test/clientcascade.test.js. */
+.zone .piece.playing-card { position: absolute; }
 
 /* Zone auto-arrangement: pieces that arrive in a zone without a placed
    position of their own flow into this grid — flex rows wrapping within

@@ -1929,6 +1929,240 @@ export function rejectTurn(runtime, input = {}) {
 }
 
 // ---------------------------------------------------------------------------
+// The single-trip GM ruling (Tyler, 15 Dec 2026): gmContext + gmRule
+// ---------------------------------------------------------------------------
+// A ruling used to be a chain of ~10 helper calls — get the open turn,
+// annotate "thinking", read the state, approve, one call per bookkeeping
+// movement, re-read to verify, set the marker, post the final say, end
+// the turn — each separated by a full agent turn of the woken GM. The
+// flow is now four steps:
+//
+//   1. the "GM thinking" annotation (unchanged: a small, early write
+//      through the ordinary events route, before any read),
+//   2. ONE read — gmContext (below): the table's state summary AND the
+//      pending turn awaiting ruling in a single response, carrying the
+//      state version (eventCount) the ruling must be planned against,
+//   3. the GM forms a plan (no tooling — the GM's judgement),
+//   4. ONE write — gmRule (below): the plan, applied server-side in one
+//      request, in order: the verdict, the GM's bookkeeping movements,
+//      the final-say annotation, and the end of the GM's turn.
+//
+// gmContext is a read like any other: the state summary and the
+// singled-out pending turn pass through the ordinary per-reader
+// redaction, so
+// a non-GM reader's context never names another player's unapproved
+// turn (visiblePending decides, exactly as on the state read).
+export function gmContext(runtime, asUser = null) {
+  const awaiting =
+    (runtime.pending || []).find((p) => p.status === 'pending' && !p.open) || null;
+  const pendingTurn =
+    awaiting && visiblePending(runtime, asUser).some((p) => p.id === awaiting.id)
+      ? redactPending(runtime, [awaiting], asUser)[0]
+      : null;
+  return {
+    state: summarize(runtime, asUser),
+    pendingTurn,
+    // The version a ruling plan is written against: gmRule refuses any
+    // plan whose baseEventCount is not the table's CURRENT eventCount.
+    baseEventCount: runtime.state.eventCount,
+    pendingVersion: runtime.pendingVersion,
+  };
+}
+
+// A full copy of everything a ruling can mutate, taken before a plan is
+// applied; restoring it is the plan's rollback. openEntry is not copied
+// as a reference — it is re-derived from the restored entries, exactly
+// as restoreRuntime derives it.
+function snapshotRuntime(runtime) {
+  return structuredClone({
+    state: runtime.state,
+    entries: runtime.entries,
+    pending: runtime.pending,
+    sealedRolls: runtime.sealedRolls,
+    idem: runtime.idem,
+    nextActionSeq: runtime.nextActionSeq,
+    nextPendingSeq: runtime.nextPendingSeq,
+    pendingVersion: runtime.pendingVersion,
+    nextSealedRollSeq: runtime.nextSealedRollSeq,
+  });
+}
+
+function restoreRuntimeSnapshot(runtime, snap) {
+  runtime.state = snap.state;
+  runtime.entries = snap.entries;
+  runtime.pending = snap.pending;
+  runtime.sealedRolls = snap.sealedRolls;
+  runtime.idem = snap.idem;
+  runtime.nextActionSeq = snap.nextActionSeq;
+  runtime.nextPendingSeq = snap.nextPendingSeq;
+  runtime.pendingVersion = snap.pendingVersion;
+  runtime.nextSealedRollSeq = snap.nextSealedRollSeq;
+  runtime.openEntry = runtime.entries.find((e) => e.open) || null;
+}
+
+// gmRule — the plan write (API operation, POST /gm-rule). Input:
+//   { actor, pendingId, baseEventCount,
+//     verdict: 'approve' | 'reject' | 'hold',
+//     reason?,            reject: required — recorded in the rejected
+//                         entry, as rejectTurn's text always has been
+//     say?,               the final-say annotation: required for approve
+//                         (the "GM: Approved — …" line) and for hold
+//                         (the note telling the player what to fix);
+//                         for reject it defaults to "GM: Rejected —
+//                         <reason>"
+//     actions?,           approve only: the GM's bookkeeping movements
+//                         (generic movements, the ordinary vocabulary —
+//                         refills, corrections, counter updates, the
+//                         current_turn marker_set that passes play,
+//                         end-of-turn resets), applied in order after
+//                         the approval
+//     idempotencyKey?, at? }
+//
+// ATOMIC, in the same spirit as submitTurnBatch: the shape is fully
+// validated before anything moves, then the steps run over a full
+// runtime snapshot — if any step fails, the snapshot is restored
+// wholesale and the error returned, so a part-failed plan leaves the
+// table EXACTLY as it was (no half-approved turn, no orphan
+// bookkeeping). STALE-GUARDED: baseEventCount must equal the table's
+// current eventCount — a plan written against a context the table has
+// since moved past is refused untouched, and the GM re-reads and
+// re-plans. IDEMPOTENT per idempotencyKey, like every GM control: a
+// retried plan returns the original result and never double-applies.
+//
+// The ledger a plan produces is built from the SAME operations the
+// step-by-step flow used — approveTurn / rejectTurn, appendAction for
+// the bookkeeping and the final say, endTurn — in the same order, so
+// the entries read exactly as a ruling always has (the thinking entry,
+// closed by the approval; the approved player entry; the GM's entry of
+// bookkeeping + final say, closed by the end of the GM turn). Nothing
+// is consolidated; playback and every client see no difference.
+//
+// The result carries the post-ruling state summary (as the GM reads
+// it), so the GM verifies end-of-turn resets from the RESPONSE — all
+// five dice back in the cup, say — with no extra read.
+export function gmRule(runtime, input = {}) {
+  const key = input.idempotencyKey || null;
+  if (key && runtime.idem[key] && runtime.idem[key].gmRule) {
+    const rec = runtime.idem[key].gmRule;
+    return { ok: true, duplicate: true, ...rec, state: summarize(runtime, input.actor || null) };
+  }
+  const cfg = runtime.config;
+  if (!cfg || !cfg.gm) return fail('this table is not GM-run — there are no pending turns to rule on');
+  if (!input.actor) return fail('a ruling plan needs the GM\'s username as "actor"');
+  if (input.actor !== cfg.gmUsername) {
+    return fail(`only the GM (${cfg.gmUsername}) can rule on turns at this table`);
+  }
+  const verdict = input.verdict;
+  if (verdict !== 'approve' && verdict !== 'reject' && verdict !== 'hold') {
+    return fail('a ruling plan needs a "verdict": "approve", "reject" or "hold"');
+  }
+  if (!Number.isInteger(input.baseEventCount)) {
+    return fail('a ruling plan needs "baseEventCount" — the eventCount from the GM context read it was planned against');
+  }
+  if (input.baseEventCount !== runtime.state.eventCount) {
+    return fail(
+      `the table has moved on since the context this plan was based on ` +
+        `(eventCount ${input.baseEventCount} → ${runtime.state.eventCount}) — re-read the GM context and re-plan`
+    );
+  }
+  const pending = (runtime.pending || []).find(
+    (p) => p.id === input.pendingId && p.status === 'pending'
+  );
+  if (!pending) return fail(`no pending turn "${input.pendingId}" awaiting a ruling`);
+  if (pending.open) {
+    return fail(`pending turn "${input.pendingId}" has not been submitted yet — there is nothing to rule on`);
+  }
+  const actions = input.actions == null ? [] : input.actions;
+  if (!Array.isArray(actions)) return fail('a ruling plan\'s "actions" must be a list of movements');
+  if (verdict !== 'approve' && actions.length) {
+    return fail('a ruling plan only carries bookkeeping movements with an approval — a rejection or a hold changes nothing on the board');
+  }
+  for (const a of actions) {
+    if (!a || !EVENT_TYPES.has(a.type)) {
+      return fail(`unknown event type "${a && a.type}" in the plan's bookkeeping movements`);
+    }
+    if (a.type === 'dice_rolled') {
+      return fail('dice rolls are made with the roll operation — a ruling plan cannot carry a roll');
+    }
+  }
+  let say = typeof input.say === 'string' ? input.say.trim() : '';
+  if (verdict === 'reject') {
+    if (typeof input.reason !== 'string' || !input.reason.trim()) {
+      return fail('a rejection needs a "reason" — the player needs to know what to fix');
+    }
+    if (!say) say = `GM: Rejected — ${input.reason.trim()}`;
+  }
+  if (!say) {
+    return fail(
+      verdict === 'hold'
+        ? 'a hold needs a "say" — the annotation telling the player what to fix'
+        : 'an approval needs a "say" — the GM\'s final-say annotation'
+    );
+  }
+
+  const at = input.at || Date.now();
+  const snap = snapshotRuntime(runtime);
+  const rollback = (error) => {
+    restoreRuntimeSnapshot(runtime, snap);
+    return fail(error);
+  };
+
+  let approvedEntrySeq = null;
+  let rejectedPendingId = null;
+  if (verdict === 'approve') {
+    const ap = approveTurn(runtime, { actor: input.actor, pendingId: pending.id, at });
+    if (!ap.ok) return rollback(ap.error);
+    approvedEntrySeq = ap.approvedEntrySeq;
+    for (let i = 0; i < actions.length; i++) {
+      const a = actions[i];
+      const r = appendAction(runtime, {
+        type: a.type,
+        actor: input.actor,
+        payload: a.payload || {},
+        idempotencyKey: a.key || null,
+        at,
+      });
+      if (!r.ok) {
+        return rollback(
+          `the ruling was NOT applied — bookkeeping movement ${i + 1} (${a.type}) failed: ${r.error}`
+        );
+      }
+    }
+  } else if (verdict === 'reject') {
+    const rj = rejectTurn(runtime, {
+      actor: input.actor,
+      pendingId: pending.id,
+      text: input.reason.trim(),
+      at,
+    });
+    if (!rj.ok) return rollback(rj.error);
+    rejectedPendingId = rj.rejectedPendingId;
+  }
+  // hold: the pending entry itself is untouched — the say below is the
+  // whole ruling (the player reads what to fix; the turn stays pending).
+  const sayRes = appendAction(runtime, {
+    type: 'annotation',
+    actor: input.actor,
+    payload: { text: say },
+    at,
+  });
+  if (!sayRes.ok) return rollback(`the ruling was NOT applied — the final-say annotation failed: ${sayRes.error}`);
+  const et = endTurn(runtime, { actor: input.actor, at });
+  if (!et.ok) return rollback(`the ruling was NOT applied — ending the GM turn failed: ${et.error}`);
+
+  const rec = {
+    verdict,
+    pendingId: pending.id,
+    approvedEntrySeq,
+    rejectedPendingId,
+    closedEntrySeq: et.closedEntrySeq,
+    eventCount: runtime.state.eventCount,
+  };
+  if (key) runtime.idem[key] = { gmRule: rec };
+  return { ok: true, duplicate: false, ...rec, state: summarize(runtime, input.actor) };
+}
+
+// ---------------------------------------------------------------------------
 // Ledger checkpoints: deriving a before-state that is not stored
 // ---------------------------------------------------------------------------
 
@@ -2521,6 +2755,37 @@ export function summarize(runtime, asUser = null) {
 // entrySeq). Backs the "actions since N" polling feed.
 export function allActions(runtime) {
   return runtime.entries.flatMap((e) => e.actions);
+}
+
+// The table STAMP: the public-metadata projection of a summary that the
+// Worker keeps in D1 (table_stamps) so the hot read paths — the tables
+// directory and the client's no-change poll — can be answered without
+// waking the table's Durable Object. It carries ONLY what the directory
+// already publishes (setup, GM facts, seated usernames, whose turn it
+// is, the open entry's shape, counts, activity time) plus the two
+// version counters a poll compares against (eventCount, pendingVersion).
+// NO state, NO pieces: a stamp is safe to serve to anyone, and
+// per-viewer redaction stays in the object, which remains the only
+// source of state. Built from a summary so every writer (the object
+// itself after a mutation, the Worker repairing from a read) produces
+// the identical shape.
+export function stampFromSummary(summary, pendingVersion) {
+  const players = (summary.seats || []).filter((x) => x.username).map((x) => x.username);
+  return {
+    tableId: summary.tableId,
+    setupId: summary.setupId,
+    setupName: summary.setupName,
+    gmMode: !!summary.gmMode,
+    gmUsername: summary.gmUsername || null,
+    players,
+    playerCount: players.length,
+    currentTurn: summary.markers ? (summary.markers.current_turn ?? null) : null,
+    openEntry: summary.ledger ? summary.ledger.openEntry : null,
+    pendingCount: summary.pendingCount || 0,
+    pendingVersion: pendingVersion || 0,
+    eventCount: summary.eventCount || 0,
+    lastActivityAt: summary.lastActivityAt ?? null,
+  };
 }
 
 // The incremental ledger read behind GET /ledger?since=<actionSeq>: only
