@@ -103,8 +103,13 @@ function sameLocation(a, b) {
 //             pieces to draw translucent at their pending location:
 //             newly spawned, or public pieces at a different location.
 //   removed — [{ piece, actor, own }]
-//             public pieces the pending turn removes: draw a faded,
-//             struck-through marker at their public location.
+//             public pieces the pending turn takes away from their
+//             public location — removed outright, or moved elsewhere:
+//             draw a faded, struck-through marker at their public
+//             location (the "taken from here" cross). The render
+//             draws this marker IN PLACE OF the solid public piece,
+//             never alongside it, so the piece shows exactly once at
+//             its origin: ghosted, with the cross on it.
 // `own` is true when the entry's actor is the viewer; a GM viewing another
 // player's pending turn gets own:false (rendered in a different tint).
 export function computeGhosts(publicPieces, pendingEntries, viewer) {
@@ -121,6 +126,13 @@ export function computeGhosts(publicPieces, pendingEntries, viewer) {
         ghosts.push({ piece, kind: 'spawned', actor: entry.actor, own });
       } else if (!sameLocation(current.location, piece.location)) {
         ghosts.push({ piece, kind: 'moved', actor: entry.actor, own });
+        // A moved piece leaves a marker at its origin too: the piece
+        // publicly sitting there has been taken from here by this
+        // turn, so it renders as the crossed ghost — the moved piece
+        // itself, ghosted — not solid next to a new ghost elsewhere.
+        if (!removed.some((r) => r.piece.id === piece.id)) {
+          removed.push({ piece: current, actor: entry.actor, own });
+        }
       }
     }
     for (const piece of Object.values(pub)) {

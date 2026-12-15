@@ -216,14 +216,18 @@ export function draftState(draft) {
 }
 
 // Fold one more movement into the draft. `event` is
-// { type, actor, payload, key, at }; the stored action keeps BOTH the
-// enriched payload (what the fold resolved — used for rendering and for
-// the undo fold) and `wirePayload`, the payload exactly as drafted,
-// which is what submission sends: the server folds the batch onto the
-// CURRENT public state and must resolve piece ids from ITS state, not
-// from the draft's possibly-stale base. A fresh action clears the redo
-// stack. Returns { ok, action } or { ok: false, error } (draft
-// unchanged).
+// { type, actor, payload, key, at, wirePayload? }; the stored action
+// keeps BOTH the enriched payload (what the fold resolved — used for
+// rendering and for the undo fold) and `wirePayload`, the payload
+// submission sends: the server folds the batch onto the CURRENT
+// public state and must resolve piece ids from ITS state, not from
+// the draft's possibly-stale base. wirePayload defaults to the
+// payload as drafted; a SEALED ROLL passes its own — the local fold
+// needs the full recorded action (zone, dump target, faces) while
+// the wire carries only the reference ({ rollRef }) the server
+// expands from its sealed record at submission. A fresh action
+// clears the redo stack. Returns { ok, action } or
+// { ok: false, error } (draft unchanged).
 export function draftApply(draft, event) {
   const state = draftState(draft);
   const action = {
@@ -232,7 +236,7 @@ export function draftApply(draft, event) {
     payload: structuredClone(event.payload || {}),
     key: event.key || null,
     at: event.at || Date.now(),
-    wirePayload: structuredClone(event.payload || {}),
+    wirePayload: structuredClone(event.wirePayload || event.payload || {}),
   };
   const res = applyEvent(state, action);
   if (!res.ok) return { ok: false, error: res.error };

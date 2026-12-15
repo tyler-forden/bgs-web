@@ -57,6 +57,24 @@ button:disabled { opacity: .45; cursor: default; }
 /* The create and name pages are single-column forms — keep them at a
    reading width even where the table page goes wide. */
 .create-page { max-width: 720px; }
+
+/* Games page (/games.html): every table, most recently active first,
+   in its management form — detail, open link and the two-tap delete. */
+.games-page { max-width: 820px; }
+.games-bar {
+  display: flex; align-items: center; gap: .8rem; margin-bottom: .6rem;
+}
+.game-row {
+  display: flex; align-items: center; gap: .7rem;
+  padding: .5rem .2rem; border-top: 1px solid var(--line);
+}
+.game-pick { display: flex; }
+.game-main { flex: 1 1 auto; display: flex; flex-direction: column; min-width: 0; }
+.game-title { font-weight: 600; color: var(--ink); text-decoration: none; }
+.game-title:hover { text-decoration: underline; }
+.game-detail { color: var(--muted, #666); font-size: .88rem; }
+.game-side { display: flex; align-items: center; gap: .6rem; flex: 0 0 auto; }
+.game-active { color: var(--muted, #666); font-size: .88rem; white-space: nowrap; }
 .hint { color: #666; font-size: .85rem; }
 .message { color: #b3261e; min-height: 1.2em; font-size: .9rem; }
 
@@ -106,6 +124,79 @@ button:disabled { opacity: .45; cursor: default; }
 }
 .pb-removal-out { opacity: 0; transform: scale(.8); }
 
+/* Dice (web/render.js): a piece whose prototype declares a LIST of
+   faces renders as a rounded square — a die, not a token — showing the
+   face currently up (its label, centred; generic over the face list,
+   no pip art). Rolling adds .die-rolling for a brief tumble: the
+   roller's own feedback (app.js shuffles the shown faces, then the
+   poll settles them on the server's results) and the playback of
+   another player's roll alike. */
+.piece.die { border-radius: 22%; background: #fff; }
+.piece.die .die-face { line-height: 1; pointer-events: none; }
+.piece.die-rolling { animation: die-tumble .5s ease; }
+@keyframes die-tumble {
+  0% { transform: rotate(0deg) translateY(0); }
+  25% { transform: rotate(-14deg) translateY(-3px); }
+  55% { transform: rotate(11deg) translateY(2px); }
+  80% { transform: rotate(-6deg) translateY(-1px); }
+  100% { transform: rotate(0deg) translateY(0); }
+}
+
+/* Turn playback of a scorecard edit: the cell that just changed
+   flashes, so the eye lands on the new score. */
+td.pb-cell { animation: pb-cell-flash .6s ease; }
+@keyframes pb-cell-flash {
+  0% { background: #fff3c4; }
+  100% { background: transparent; }
+}
+
+/* Scorecard (render.js): a grid of fillable text cells — declared rows
+   down the left, one column per seat. Compact enough to sit on the
+   board without dominating it, with tap-sized inputs for phones; sum
+   rows are bold on a tinted band and are never inputs. */
+.scorecard-wrap { max-width: 100%; overflow-x: auto; }
+.scorecard { border-collapse: collapse; background: #fff; font-size: .9rem; }
+.scorecard th, .scorecard td { border: 1px solid #ccc; padding: .18rem .3rem; }
+.scorecard thead th { background: #f0ede6; color: #444; font-weight: 600; text-align: center; }
+.scorecard .scorecard-row-label { text-align: left; font-weight: 500; color: #444; white-space: nowrap; }
+/* A row's optional hint: a short explanation of what the row scores,
+   in small muted text under the label. It wraps (overriding the label
+   cell's nowrap) within a capped width, so a long hint folds onto a
+   second line instead of stretching the column on a phone. */
+.scorecard .scorecard-row-hint {
+  white-space: normal; max-width: 11rem; margin-top: .12rem;
+  font-size: .72rem; font-weight: 400; line-height: 1.3; color: #8a8578;
+}
+.scorecard td { padding: .1rem; text-align: center; }
+.scorecard-cell {
+  width: 3.4rem; max-width: 100%; box-sizing: border-box;
+  border: 0; background: transparent; font: inherit; text-align: center;
+  padding: .22rem .1rem;
+}
+.scorecard-cell:focus { outline: 2px solid #1565c0; outline-offset: -2px; background: #eef4fb; }
+.scorecard-sum-row th, .scorecard-sum-row td { background: #f7f3e8; font-weight: 700; }
+.scorecard-sum { text-align: center; }
+
+/* The Roll control on a zone holding dice (render.js): overlaid on the
+   zone wrap's top-right corner, so it sits the same on a board slot
+   and in the stacked layout. */
+.zone-wrap { position: relative; }
+/* The Roll control sits in the zone's header row, in the layout flow
+   (it used to float, position:absolute, over the wrap's top-right
+   corner — taps aimed at the dice landed on it and rolled again;
+   15 Dec 2026). In flow it takes its own space above the play area. */
+.roll-dice-btn {
+  margin-left: .5rem;
+  vertical-align: middle;
+  font-size: .8rem; font-weight: 600;
+  padding: .18rem .55rem;
+  border-radius: 999px;
+  border: 1.5px solid #4e342e;
+  background: #fff8e1; color: #4e342e;
+  cursor: pointer;
+}
+.roll-dice-btn:hover { background: #ffecb3; }
+
 main { display: flex; gap: 1.5rem; align-items: flex-start; flex-wrap: wrap; }
 .board-column { flex: 1 1 340px; }
 .side-panel { flex: 1 1 300px; display: flex; flex-direction: column; gap: 1rem; }
@@ -116,6 +207,19 @@ main { display: flex; gap: 1.5rem; align-items: flex-start; flex-wrap: wrap; }
   padding: .7rem .9rem;
 }
 .panel-block h2 { margin: 0 0 .5rem; font-size: 1rem; }
+
+/* Accordion section header (the Game master block): the heading is a
+   full-width button; the body below it carries the spacing the h2
+   margin used to provide, so a collapsed section is just the header. */
+.panel-block h2.accordion-heading { margin: 0; }
+.accordion-toggle {
+  display: flex; align-items: center; gap: .45rem; width: 100%;
+  font: inherit; text-align: left; color: inherit;
+  background: none; border: 0; padding: 0; cursor: pointer;
+}
+.accordion-chevron { font-size: .8em; transition: transform .15s ease; }
+.accordion-toggle.open .accordion-chevron { transform: rotate(90deg); }
+#gm-body { margin-top: .5rem; }
 .component-title { font-weight: 600; font-size: .95rem; color: #444; margin: .7rem 0 .25rem; }
 
 /* Board (grid component) */
@@ -168,6 +272,17 @@ main { display: flex; gap: 1.5rem; align-items: flex-start; flex-wrap: wrap; }
 }
 .zone .zone-grid .piece { position: static; pointer-events: auto; }
 .zone .zone-grid .piece.ghost { pointer-events: none; }
+/* A playing card in the flow grid must stay POSITIONED, though: its
+   rank/suit corners are absolutely positioned against the card itself
+   (.pc-corner), and the static reset above strips the card of that
+   anchor — the corners then position against the zone wrap and pile
+   up, garbled and overlapping, at the zone's own top-left and
+   bottom-right corners while the cards show only their centre glyph
+   (Tyler's Ninety-nine hands, 15 Dec 2026). position: relative keeps
+   the card in the flex flow exactly as static does, while restoring
+   the anchor. (Specificity must beat the static rule above: four
+   classes against its three.) */
+.zone .zone-grid .piece.playing-card { position: relative; }
 
 /* Supplies + pieces */
 .supply {
@@ -289,8 +404,10 @@ main { display: flex; gap: 1.5rem; align-items: flex-start; flex-wrap: wrap; }
   pointer-events: none;
   cursor: default;
 }
-/* A piece the pending turn moves: its ghost sits at the destination while
-   the real piece stays at the origin until approval. */
+/* A piece the pending turn takes away from where it publicly sits
+   (removed, or moved elsewhere): the piece ITSELF renders in this
+   crossed, faded form at its origin — the render swaps the solid
+   piece for this marker, never draws both. */
 .piece.ghost-removed { opacity: .3; border-style: dotted; text-decoration: line-through; }
 /* GM viewing someone else's pending turn: a different tint. */
 .piece.ghost-other { background: rgba(237, 231, 246, .6); }

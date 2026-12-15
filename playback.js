@@ -29,6 +29,22 @@
 //     arrives — that policy lives in app.js; this module's runner
 //     simply stops when told, and reports a fold that no longer
 //     applies as `broken` so the caller can snap.
+//
+// SHAPES (the boundary that once broke this in live play): a ledger
+// entry's prevState is an ENGINE STATE — components and seats as
+// id-keyed maps — because that is what the server stores and sends.
+// The fold (web/optimistic.js's applyToSummary) and the renderer both
+// speak SUMMARY — components and seats as arrays. planSummary below
+// is the one conversion between them: app.js runs every plan's
+// prevState through it before the runner starts. Feeding the raw
+// state in instead folds nothing and renders nothing (the maps have
+// no .map/.filter) — silently, because the poll loop swallows the
+// throw. The unit tests missed it for a long time because their
+// fixture hand-converted prevState before planning; the regression
+// coverage now drives raw server-shaped entries through the whole
+// pipeline (test/playback.test.js).
+
+import { stateToSummaryFields } from './optimistic.js';
 
 // The action types with something to SEE. Everything else in an entry
 // (annotations, markers, seat claims, component adds) still folds —
@@ -38,10 +54,19 @@ const VISUAL_TYPES = new Set([
   'piece_moved',
   'piece_removed',
   'counter_changed',
+  'dice_rolled',
+  'scorecard_cell_set',
 ]);
 
 export function isVisualAction(action) {
-  return !!action && VISUAL_TYPES.has(action.type);
+  if (!action || !VISUAL_TYPES.has(action.type)) return false;
+  // A roll whose results were redacted for this viewer (the dice sit in
+  // a private area) arrives with its rolls stripped — there is nothing
+  // this viewer may watch land, so it folds silently underneath.
+  if (action.type === 'dice_rolled') {
+    return Array.isArray(action.payload && action.payload.rolls) && action.payload.rolls.length > 0;
+  }
+  return true;
 }
 
 // Per-action step time for a turn with `visualCount` visual actions:
@@ -88,6 +113,19 @@ export function planPlayback(entries, view) {
   return plans.sort((a, b) => a.entrySeq - b.entrySeq);
 }
 
+// The summary a plan's prevState becomes before the runner folds
+// from it: the entry's own state fields (pieces, components, seats,
+// markers, counters) laid over the viewer's currently adopted
+// summary, which supplies everything the state does not determine
+// (gmMode, brief, pending, the ledger bookkeeping). Tolerates a
+// prevState that is already summary-shaped (arrays pass through
+// Object.values unchanged in effect). Null in, null out — the runner
+// treats a missing snapshot as broken and the caller snaps.
+export function planSummary(prevState, baseSummary) {
+  if (!prevState) return null;
+  return { ...(baseSummary || {}), ...stateToSummaryFields(prevState) };
+}
+
 // A counter's current value in a summary (null when absent) — the
 // playback driver reads the before/after values of a counter_changed
 // step straight from the folded summaries, so clamping and value-vs-
@@ -129,10 +167,12 @@ export function overlaySummaryPieces(summary, finalPieces) {
 //                          "before" frame to render first), or null
 //   runner.advance()     → folds any leading non-visual actions, then
 //                          one visual action, and describes the step:
-//                          { type, pieceId, counter, durationMs,
-//                            entrySeq, actor }
+//                          { type, pieceId, counter, scorecard,
+//                            durationMs, entrySeq, actor }
 //                          counter is { id, from, to } for a
-//                          counter_changed step, else null. Returns
+//                          counter_changed step, else null; scorecard
+//                          is { id, row, seat } for a scorecard_cell_set
+//                          step, else null. Returns
 //                          null when playback is finished, cancelled
 //                          or broken.
 //   runner.cancel()      → stops: advance() returns null from now on
@@ -202,6 +242,13 @@ export function createPlayback(plans, fold) {
                 payload.pieceId ||
                 (payload.piece && payload.piece.id) ||
                 null,
+              // A roll names every die it turned (the fold has already
+              // set their final faces; the presenter tumbles exactly
+              // these elements for the step).
+              pieceIds:
+                raw.type === 'dice_rolled'
+                  ? (payload.rolls || []).map((r) => r.pieceId)
+                  : null,
               counter:
                 raw.type === 'counter_changed'
                   ? {
@@ -209,6 +256,13 @@ export function createPlayback(plans, fold) {
                       from: counterValue(before, payload.counterId || payload.component),
                       to: counterValue(current, payload.counterId || payload.component),
                     }
+                  : null,
+              // A scorecard edit names the cell it filled (the fold has
+              // already set the new text in this render; the presenter
+              // flashes exactly that cell for the step).
+              scorecard:
+                raw.type === 'scorecard_cell_set'
+                  ? { id: payload.scorecardId, row: payload.row, seat: payload.seat }
                   : null,
               durationMs: plan.stepMs,
               entrySeq: plan.entrySeq,

@@ -15,8 +15,7 @@
   <nav id="menu" class="menu" hidden>
     <a class="menu-item" href="/create.html">➕ New game</a>
     <a class="menu-item" href="/gallery.html">Component gallery</a>
-    <div class="menu-section">Tables in progress</div>
-    <div id="menu-tables"></div>
+    <a class="menu-item" href="/games.html">Games</a>
   </nav>
   <div class="table-bar">
     <label>Username
@@ -53,19 +52,28 @@
         <button id="draft-redo" hidden>↪ Redo draft</button>
         <button id="discard-draft" hidden>Discard draft</button>
         <button id="undo-turn">Undo last turn</button>
+        <button id="replay-turn">Replay last turn</button>
       </div>
       <p id="message" class="message"></p>
     </div>
     <div class="panel-block" id="gm-block" hidden>
-      <h2>Game master</h2>
-      <div id="gm-info"></div>
-      <div id="gm-brief-view" class="brief-view"></div>
-      <div id="pending-list"></div>
-      <div id="pass-play" class="pass-play" hidden>
-        <label>Pass play to
-          <select id="pass-target"></select>
-        </label>
-        <button id="pass-play-btn">Pass play</button>
+      <h2 class="accordion-heading">
+        <button id="gm-toggle" class="accordion-toggle" type="button"
+                aria-expanded="false" aria-controls="gm-body">
+          <span class="accordion-chevron" aria-hidden="true">▸</span>
+          Game master
+        </button>
+      </h2>
+      <div id="gm-body" hidden>
+        <div id="gm-info"></div>
+        <div id="gm-brief-view" class="brief-view"></div>
+        <div id="pending-list"></div>
+        <div id="pass-play" class="pass-play" hidden>
+          <label>Pass play to
+            <select id="pass-target"></select>
+          </label>
+          <button id="pass-play-btn">Pass play</button>
+        </div>
       </div>
     </div>
     <div class="panel-block" id="counters-block" hidden>

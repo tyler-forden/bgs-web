@@ -14,15 +14,21 @@
 // mirror the real setups' components and placements.
 //
 // The fixtures are inert: no server calls, no table is touched, and the
-// buttons do nothing.
+// buttons do nothing. One exception, labelled where it sits: the dice
+// cup's Roll button genuinely rolls — it drives the shared engine in
+// the page (the same roll operation the server runs), so the dice
+// behave here exactly as they do on a live table.
 
 import { computeGhosts } from './ghost.js';
-import { createRuntime, appendAction, summarize } from './engine.js';
+import { createRuntime, appendAction, summarize, rollDiceInZone } from './engine.js';
 import {
   pieceEl,
   supplyRowEl,
   gridComponentEl,
   zoneComponentEl,
+  scorecardEl,
+  scorecardSum,
+  scorecardSumText,
   boardComponentEl,
   ghostLegend,
   statusText,
@@ -393,6 +399,169 @@ section('components', 'Supply — a deck (stack supply)', "A stack supply holds 
   sec.appendChild(supplyRowEl(deckSupply));
 });
 
+// Dice — a real runtime fixture, like the private-hand pair on the
+// Ninety-nine tab: the engine itself builds a dice supply, a cup zone
+// and a tray zone and deals five dice into the cup, and the section
+// renders the summary through the real zone builder. The Roll button
+// is wired to the engine's own roll operation (rollDiceInZone — the
+// function the server's roll route calls), so this cup genuinely
+// rolls. The cup declares rollsInto — its dump target — so a roll
+// re-faces the dice AND lands them in the tray in the same ledger
+// entry: the physical flow (dice in the cup, shake, dump). The line
+// under the zones shows the entry the roll recorded. On a live table
+// the same control appears on any zone holding dice, and the results
+// come from the server — UNLESS the zone declares `roll: false`, like
+// the held zone here (one keeper already sits in it): it never offers
+// a Roll control, and the roll operation refuses it, so held dice can
+// never be re-rolled in place.
+const diceRuntime = createRuntime({
+  id: 'gallery-dice',
+  name: 'Dice fixture',
+  seats: [{ id: 'P1', label: 'Player 1' }, { id: 'P2', label: 'Player 2' }],
+  events: [
+    {
+      type: 'component_added',
+      payload: {
+        component: {
+          id: 'dice-supply', kind: 'supply', label: 'Dice', count: 5,
+          piece: { kind: 'die', label: 'D6', faces: [1, 2, 3, 4, 5, 6] },
+        },
+      },
+    },
+    { type: 'component_added', payload: { component: { id: 'cup', kind: 'zone', label: 'Dice cup', rollsInto: 'tray' } } },
+    { type: 'component_added', payload: { component: { id: 'tray', kind: 'zone', label: 'Dice tray' } } },
+    { type: 'component_added', payload: { component: { id: 'held', kind: 'zone', label: 'Held dice', roll: false } } },
+    ...Array.from({ length: 5 }, () => ({
+      type: 'piece_spawned',
+      payload: { fromSupply: 'dice-supply', to: { component: 'cup' } },
+    })),
+  ],
+}, 'gallery-dice-table', { gm: false, gmUsername: null, brief: null });
+// One keeper already sits in the held zone — that is what the zone is
+// for, and it is why the fixture can show the roll: false declaration
+// doing its job (a die present, no Roll control offered).
+{
+  const aDie = Object.values(diceRuntime.state.pieces)[0];
+  appendAction(diceRuntime, {
+    type: 'piece_moved', actor: 'Gallery',
+    payload: { pieceId: aDie.id, to: { component: 'held' } },
+  });
+}
+const diceSummary = summarize(diceRuntime, 'Gallery');
+const diceCup = diceSummary.components.find((c) => c.id === 'cup');
+const diceTray = diceSummary.components.find((c) => c.id === 'tray');
+const diceHeld = diceSummary.components.find((c) => c.id === 'held');
+
+section('components', 'Dice — the cup', 'A die is a piece whose prototype declares a LIST of faces — this D6 declares [1, 2, 3, 4, 5, 6] — and the piece shows the face currently up, its label centred (no pip art; a custom die would declare label or image faces instead). Any zone holding dice offers a Roll control: rolling is a server-side table action, never a client choice, and lands in the ledger as its own entry. This fixture cup declares a dump target (rollsInto: the tray) — press Roll and the dice are re-faced and dumped into the tray in the one entry, the physical flow: dice in the cup, shake, dump. The tray keeps its own Roll control — rerolls happen there, on the dice remaining in it. The held zone declares roll: false instead: a keeper already sits in it, and it offers no Roll control at all, so held dice can never be re-rolled in place. The line beneath is the entry the roll recorded.', (sec) => {
+  const status = document.createElement('p');
+  status.className = 'gallery-note';
+  status.textContent = 'Not rolled yet — every die shows its first face: four wait in the cup, one keeper already sits in the held zone.';
+  const view = makeView(diceSummary.pieces, [], 'Gallery', diceSummary.seats);
+  const doRoll = (zoneId) => {
+    const res = rollDiceInZone(diceRuntime, { actor: 'Gallery', zone: zoneId });
+    if (!res.ok) {
+      status.textContent = res.error;
+      return;
+    }
+    // The built elements are updated in place: each die's face span
+    // takes the recorded label, and a dumped die's element moves into
+    // the tray's grid — the fixture shows the landing, not just the
+    // numbers.
+    for (const r of res.rolls) {
+      const faceEl = faceEls.get(r.pieceId);
+      if (faceEl) faceEl.textContent = r.label;
+      const pieceEl = pieceEls.get(r.pieceId);
+      const nowIn = diceRuntime.state.pieces[r.pieceId].location.component;
+      if (pieceEl && elZone.get(r.pieceId) !== nowIn) {
+        gridOf(nowIn).appendChild(pieceEl);
+        elZone.set(r.pieceId, nowIn);
+      }
+    }
+    refreshRollButtons();
+    const entry = diceRuntime.entries[diceRuntime.entries.length - 1];
+    status.textContent = `Ledger: ${entry.actions[0].text}`;
+  };
+  const cupWrap = zoneComponentEl(diceCup, view, { rollDice: (comp) => doRoll(comp.id) });
+  const trayWrap = zoneComponentEl(diceTray, view, { rollDice: (comp) => doRoll(comp.id) });
+  const heldWrap = zoneComponentEl(diceHeld, view, { rollDice: (comp) => doRoll(comp.id) });
+  // The tray starts empty, so the real zone builder gave it no Roll
+  // control; the fixture adds one with the same shape, hidden until
+  // the tray actually holds dice (a live table's re-render does this
+  // by construction — the fixture updates in place instead).
+  const rollButton = (zoneId) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'roll-dice-btn';
+    btn.title = 'Roll every die in this zone — the server generates the results';
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      doRoll(zoneId);
+    });
+    return btn;
+  };
+  const findIn = (el, cls) => {
+    if (el.classList && el.classList.contains(cls)) return el;
+    for (const child of el.children || []) {
+      const hit = child && typeof child === 'object' ? findIn(child, cls) : null;
+      if (hit) return hit;
+    }
+    return null;
+  };
+  const wraps = { cup: cupWrap, tray: trayWrap };
+  const rollBtns = {};
+  for (const [zoneId, wrap] of Object.entries(wraps)) {
+    let btn = findIn(wrap, 'roll-dice-btn');
+    if (!btn) {
+      btn = rollButton(zoneId);
+      wrap.appendChild(btn);
+    }
+    rollBtns[zoneId] = btn;
+  }
+  // Each zone's Roll control names the dice currently in it and hides
+  // when it holds none.
+  const refreshRollButtons = () => {
+    for (const [zoneId, btn] of Object.entries(rollBtns)) {
+      const n = Object.values(diceRuntime.state.pieces).filter(
+        (p) => p.location && p.location.component === zoneId
+      ).length;
+      btn.textContent = `Roll ${n} ${n === 1 ? 'die' : 'dice'}`;
+      btn.hidden = n === 0;
+    }
+  };
+  const zoneInner = {};
+  const gridOf = (zoneId) => {
+    const zoneEl = zoneInner[zoneId];
+    let grid = findIn(zoneEl, 'zone-grid');
+    if (!grid) {
+      grid = document.createElement('div');
+      grid.className = 'zone-grid';
+      zoneEl.appendChild(grid);
+    }
+    return grid;
+  };
+  for (const [zoneId, wrap] of Object.entries(wraps)) zoneInner[zoneId] = findIn(wrap, 'zone');
+  const faceEls = new Map();
+  const pieceEls = new Map();
+  const elZone = new Map();
+  const findFace = (el) => findIn(el, 'die-face');
+  const collect = (el, zoneId) => {
+    if (el.dataset && el.dataset.pieceId) {
+      pieceEls.set(el.dataset.pieceId, el);
+      elZone.set(el.dataset.pieceId, zoneId);
+      const face = findFace(el);
+      if (face) faceEls.set(el.dataset.pieceId, face);
+    }
+    for (const child of el.children || []) {
+      if (child && typeof child === 'object') collect(child, zoneId);
+    }
+  };
+  collect(cupWrap, 'cup');
+  collect(trayWrap, 'tray');
+  collect(heldWrap, 'held');
+  refreshRollButtons();
+  sec.append(cupWrap, trayWrap, heldWrap, status);
+});
+
 section('components', 'Status line', "The one-line summary at the top of the side panel — here, a table where your turn is waiting for GM approval.", (sec) => {
   const p = panel('Table');
   const d = document.createElement('div');
@@ -426,6 +595,56 @@ section('components', 'Counter', 'A resource tracker (this one is Gold). Plus an
   const p = panel('Counters');
   p.appendChild(counterRowEl(goldCounter));
   sec.appendChild(p);
+});
+
+// Scorecard — a plain fixture (not a runtime like the dice cup): the
+// grid is built by the real scorecardEl over fixture data shaped like
+// a live summary's component, and edits stay LOCAL to this page —
+// typing in a cell updates the fixture's cells and the Total re-sums
+// in place, exactly the display-time computation a live table renders.
+// On a live table the same edit is a scorecard_cell_set MOVEMENT: it
+// lands in the ledger, and on a GM table it is part of the turn the
+// player submits for approval.
+section('components', 'Scorecard', 'A grid of fillable text cells: the declared rows run down the left and each seat gets a column — a claimed seat shows its username (Tyler), an unclaimed one its label (Player 2). Cells hold free text (the dash in Chance is just text; it counts as 0). A row may declare a hint — a short explanation of what the row scores, shown quietly under its label, as Chance does here. The Total row is a SUM row: not editable, computed at display time from the numeric cells above it in each column — the state stores no totals. On a live table, committing a cell is a recorded movement; here, edits are local to this fixture and the Total re-sums as you type.', (sec) => {
+  const card = {
+    kind: 'scorecard', id: 'fixture-scores', label: 'Scores',
+    rows: [
+      { id: 'ones', label: 'Ones' },
+      { id: 'twos', label: 'Twos' },
+      { id: 'chance', label: 'Chance', hint: 'Any dice — add them all up' },
+      { id: 'total', label: 'Total', sum: true },
+    ],
+    cells: { ones: { P1: '3' }, chance: { P1: '17', P2: '—' } },
+  };
+  const seats = [
+    { id: 'P1', label: 'Player 1', username: 'Tyler' },
+    { id: 'P2', label: 'Player 2', username: null },
+  ];
+  const el = scorecardEl(card, { seats }, {
+    scorecardCellSet: (c, row, seat, text) => {
+      if (text === '') {
+        if (card.cells[row]) delete card.cells[row][seat];
+      } else {
+        (card.cells[row] = card.cells[row] || {})[seat] = text;
+      }
+      // Like the dice cup above, the built elements update in place:
+      // each sum cell's text is recomputed from the fixture's cells.
+      const walk = (node) => {
+        if (node.dataset && typeof node.dataset.cellKey === 'string') {
+          const [, rowId, seatId] = node.dataset.cellKey.split(':');
+          const rowDef = card.rows.find((r) => r.id === rowId);
+          if (rowDef && rowDef.sum === true) {
+            node.textContent = scorecardSumText(scorecardSum(card, rowId, seatId));
+          }
+        }
+        for (const child of node.children || []) {
+          if (child && typeof child === 'object') walk(child);
+        }
+      };
+      walk(el);
+    },
+  });
+  sec.appendChild(el);
 });
 
 section('components', "Pending turn — the player's view", 'A submitted turn waiting on the GM, as the player who sent it sees it: no buttons.', (sec) => {
@@ -906,11 +1125,13 @@ function nnComponents(deckRemaining) {
     piece: { kind: 'card-back', label: 'Deck', color: '#7a1f2b', image: '/assets/cards/card-back.svg' },
     at: { x: 0, y: 8, w: 2, h: 3.25 },
   }, {
-    kind: 'zone', id: 'trick', label: 'Trick', holds: 'card', at: { x: 5.75, y: 8, w: 6, h: 3.25 },
+    kind: 'zone', id: 'trick', label: 'Trick', holds: 'card', at: { x: 3, y: 8, w: 6, h: 3.25 },
+  }, {
+    kind: 'zone', id: 'revealed-bids', label: 'Revealed bids', holds: 'card', at: { x: 10, y: 8, w: 6, h: 3.25 },
   }];
   const rows = [['p2', 'Player 2', 0], ['p3', 'Player 3', 4], ['p1', 'Player 1', 12]];
   for (const [key, label, y] of rows) {
-    comps.push({ kind: 'zone', id: `${key}-bid`, label: `${label} — bid cards`, holds: 'card', at: { x: 0, y, w: 2.25, h: 3.25 } });
+    comps.push({ kind: 'zone', id: `${key}-bid`, label: `${label} — bid cards`, holds: 'card', at: { x: 0, y, w: 6, h: 3.25 } });
     comps.push({ kind: 'zone', id: `${key}-hand`, label: `${label} — hand`, holds: 'card', sort: ['suitOrder', 'rankOrder'], at: { x: 2.5, y, w: 12, h: 3.25 } });
     comps.push({ kind: 'zone', id: `${key}-won`, label: `${label} — won tricks`, holds: 'card', at: { x: 15, y, w: 2.5, h: 3.25 } });
   }

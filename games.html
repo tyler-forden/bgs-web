@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Games — Board Game Sandbox</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>🎲 Games</h1>
+  <p class="hint"><a href="/">← Back to the table</a></p>
+</header>
+
+<main class="games-page">
+  <section class="panel-block">
+    <div class="games-bar">
+      <label><input id="select-all" type="checkbox"> Select all</label>
+      <button id="delete-selected" disabled>Delete selected</button>
+    </div>
+    <div id="games-list"></div>
+    <p id="message" class="message"></p>
+    <p class="hint">Every game on the sandbox, most recently active first.
+       Deleting a game removes it for everyone and cannot be undone —
+       the button always asks you to confirm.</p>
+  </section>
+</main>
+
+<script type="module" src="games.js"></script>
+</body>
+</html>

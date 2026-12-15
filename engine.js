@@ -10,12 +10,18 @@
 // "Generic movements; the agent interprets"):
 //
 //   - The engine knows ONLY generic components (pieces, supplies, zones/grids,
-//     counters, markers) and generic movements. There are no per-game
+//     counters, markers, scorecards) and generic movements. There are no per-game
 //     definitions, no state machines, no turn enforcement and no win logic
 //     anywhere in this file — ever.
 //   - A "game" is a table SETUP: a script of generic setup events (add a grid,
 //     add two supplies, …) applied when a table is created. The setup says
 //     what is on the table, never how a game works.
+//   - A stack supply in a setup may declare `shuffle: true` (config data):
+//     when a table is CREATED, that stack's contents are randomised before
+//     the setup script runs, so the script's own deal (spawns from the
+//     stack) deals random cards and the stored snapshot/ledger record what
+//     was actually dealt. The setup file itself is never mutated — its
+//     baked order stays deterministic for fixtures and validation.
 //   - Anyone at the table can move anything (freedom of play). The ledger
 //     records who did it. Interpretation — whose turn it effectively is,
 //     whether a move won a game, what the bookkeeping should be — belongs to
@@ -64,7 +70,23 @@
 //     actor,        // the username whose turn this entry records (or the GM,
 //                   // or "setup" for the setup script's entry)
 //     prevState,    // SNAPSHOT of the table state as it was when this entry
-//                   // opened — stored, not derived
+//                   // opened — present ONLY on checkpoint entries (every
+//                   // LEDGER_CHECKPOINT_EVERY entries; entry 0 always).
+//                   // Every other entry stores its actions alone, and its
+//                   // before-state is DERIVED server-side by stateAtEntry:
+//                   // clone the nearest checkpoint at or before the point,
+//                   // then replay the intervening entries' actions through
+//                   // the ordinary fold. Actions record their outcomes
+//                   // (spawned piece ids, dice faces, drawn cards), so the
+//                   // replay is exact — the chain invariant below is what
+//                   // the whole design already rested on. Reads that serve
+//                   // an entry (the ledger read, via redactEntry) attach
+//                   // the reconstructed snapshot, so the wire shape is the
+//                   // one it always was; only STORAGE is checkpointed.
+//                   // (Pending turn entries are not ledger entries and
+//                   // keep their own snapshot: theirs is the state a batch
+//                   // folded over, which a later undo can make
+//                   // underivable from the ledger — see submitTurnBatch.)
 //     actions,      // the generic movements that actor carried out this turn
 //     openedAt, closedAt, closedBy, open
 //   }
@@ -79,17 +101,18 @@
 //   - The current-turn marker (markers.current_turn) is a generic marker set
 //     by players/GM; it effectively points at whose entry is open. The engine
 //     stores it and NEVER interprets it.
-//   - Because every entry carries its prevState, an entry is a self-contained
-//     unit for the GM to interpret/verify, a per-turn diff for replay, and
-//     the natural UNDO unit: reverting an entry = restore its prevState and
-//     drop the entry.
+//   - Because a checkpoint entry carries its prevState and every entry's
+//     actions fold exactly onto the next state (see replayEntry), an entry
+//     is a self-contained unit for the GM to interpret/verify, a per-turn
+//     diff for replay, and the natural UNDO unit: reverting an entry =
+//     restore the state it opened from (stateAtEntry) and drop the entry.
 
 // ---------------------------------------------------------------------------
 // The generic movement vocabulary — the whole language of the sandbox
 // ---------------------------------------------------------------------------
 
 export const EVENT_TYPES = new Set([
-  'component_added', // { component } — a board, grid, zone, supply or counter appears
+  'component_added', // { component } — a board, grid, zone, supply, counter or scorecard appears
   'piece_spawned', //   { fromSupply?, piece?, pieceId?, to } — a piece appears
   'piece_moved', //     { pieceId, to } — engine records "from" into the action
   'piece_removed', //   { pieceId } — engine records "from" into the action
@@ -99,9 +122,38 @@ export const EVENT_TYPES = new Set([
   'annotation', //      { text } — a free-text ruling/note by a username; this
   //                      is how the AI GM records what movements mean
   'seat_claimed', //    { seat, username } — identity bookkeeping only
+  'dice_rolled', //     { zone, rollsInto?, rolls: [{ pieceId, face }] } — the
+  //                      dice in a zone landed on new faces. The results are
+  //                      generated by the SERVER at roll time and recorded
+  //                      in the action; clients can never append this type
+  //                      themselves with results of their own choosing
+  //                      (appendAction refuses it outright; submitTurnBatch
+  //                      accepts it only by REFERENCE to a sealed roll —
+  //                      see sealRoll below), so a recorded roll is a fact
+  //                      of the game, never a claim. A zone may declare
+  //                      `rollsInto: '<zoneId>'` — where its dice land when
+  //                      rolled (the physical flow: dice in the cup, shake,
+  //                      dump the cup's contents into the tray); the roll
+  //                      operation stamps the target into the action and
+  //                      the fold moves the dice as it re-faces them, one
+  //                      atomic step. Without rollsInto, a roll changes
+  //                      faces in place, as rolls always did. A zone may
+  //                      instead declare `roll: false` — it offers NO roll
+  //                      at all: the client shows no Roll control for it
+  //                      and both roll operations refuse it. That is how a
+  //                      setup keeps held dice safe: the keepers sit in a
+  //                      no-roll zone and can never be re-rolled in place
+  //                      (they can still be moved, like any piece). No
+  //                      declaration — or `roll: true` — keeps the ordinary
+  //                      behaviour: a zone holding dice may be rolled.
+  'scorecard_cell_set', // { scorecardId, row, seat, text } — one cell of a
+  //                      scorecard component now holds this free text for
+  //                      this seat's column. An ordinary movement: it is
+  //                      drafted and approved like any other on GM tables,
+  //                      and undoes like any other.
 ]);
 
-const COMPONENT_KINDS = new Set(['board', 'grid', 'zone', 'supply', 'counter']);
+const COMPONENT_KINDS = new Set(['board', 'grid', 'zone', 'supply', 'counter', 'scorecard']);
 
 // Movement types that physically change the table. On a GM-run table these
 // require the actor to hold a claimed seat (see appendAction and
@@ -172,6 +224,31 @@ export function validateSetup(setup) {
     });
     if (!res.ok) errors.push(`setup event ${i} (${ev.type}): ${res.error}`);
   });
+  // A zone's dump target (rollsInto) can only be judged once every
+  // component exists — a setup may add the cup before the tray — so it
+  // is checked over the folded scratch state, not per event. The same
+  // pass judges `roll` declarations (a zone may declare roll: false to
+  // offer no roll — see the dice_rolled note above).
+  for (const comp of Object.values(scratch.components)) {
+    if (!comp) continue;
+    if (comp.roll != null) {
+      if (comp.kind !== 'zone') {
+        errors.push(`component "${comp.id}" declares roll but is a ${comp.kind} — only a zone can declare whether it offers a roll`);
+      } else if (typeof comp.roll !== 'boolean') {
+        errors.push(`zone "${comp.id}" declares roll ${JSON.stringify(comp.roll)} — it must be true or false (false offers no roll)`);
+      }
+    }
+    if (comp.rollsInto == null) continue;
+    if (comp.kind !== 'zone') {
+      errors.push(`component "${comp.id}" declares rollsInto but is a ${comp.kind} — only a zone can dump its dice when rolled`);
+      continue;
+    }
+    if (typeof comp.rollsInto !== 'string' || !scratch.components[comp.rollsInto]) {
+      errors.push(`zone "${comp.id}" declares rollsInto "${comp.rollsInto}", which is not a component in this setup`);
+    } else if (scratch.components[comp.rollsInto].kind !== 'zone') {
+      errors.push(`zone "${comp.id}" dumps into "${comp.rollsInto}", which is a ${scratch.components[comp.rollsInto].kind}, not a zone`);
+    }
+  }
   return errors;
 }
 
@@ -240,6 +317,95 @@ export function displayComponentLabel(state, comp) {
   return label.replace(new RegExp(`\\b${escapeRegExp(seatId)}\\b`), seat.username);
 }
 
+// ---------------------------------------------------------------------------
+// Dice — a piece is a DIE when its prototype declares a LIST of faces
+// (`faces: [...]`, config data like any other prototype field). A d6 is
+// the face list [1, 2, 3, 4, 5, 6]; a custom die declares labels, or
+// face objects ({ label, value?, image?, color? }) — the model never
+// hardcodes a number of sides. The piece's `face` field is the INDEX
+// of the face currently up; rolling replaces it (see the dice_rolled
+// movement and rollDiceInZone). The engine deals in indices only —
+// what a face MEANS (a pip count, a symbol, a success) is, like
+// everything else here, for the players and the GM to interpret.
+// ---------------------------------------------------------------------------
+export function isDiePiece(piece) {
+  return !!piece && Array.isArray(piece.faces) && piece.faces.length > 0;
+}
+
+// A face's display label: a primitive face labels itself; a face object
+// labels by its `label` (falling back to its `value`).
+export function dieFaceLabel(face) {
+  if (face == null) return '';
+  if (typeof face === 'object') return String(face.label ?? face.value ?? '');
+  return String(face);
+}
+
+// A prototype's declared faces, validated: when `faces` is present at
+// all it must be a non-empty array. Returns an error string or null.
+function facesError(proto) {
+  if (!proto || proto.faces == null) return null;
+  if (!Array.isArray(proto.faces) || proto.faces.length === 0) {
+    return 'a prototype\'s "faces" must be a non-empty array when declared';
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Scorecards — a component declaring an ordered list of ROWS (`rows:
+// [{ id, label }, ..., { id, label, sum: true }]`). A row may also
+// declare a `hint`: a short explanation of what the row scores, shown
+// quietly beside the label so players know what the row is for while
+// filling it in — display text only, never read by the engine. The
+// columns are the
+// table's seats (no declaration needed — a scorecard is a grid over the
+// seats by construction). Cell state is free text per (row, seat),
+// stored on the component; a SUM row's displayed value is computed at
+// display time from the numeric fillable cells above it in the same
+// column and is never stored. What a row MEANS (a Yahtzee category, a
+// race split, a victory-point track) is, like everything else here,
+// for the players and the GM — the engine only keeps the grid.
+// ---------------------------------------------------------------------------
+
+// A scorecard's declared rows, validated. Returns an error string or null.
+function scorecardRowsError(id, rows) {
+  if (!Array.isArray(rows) || rows.length === 0) {
+    return `scorecard "${id}" needs a non-empty "rows" list of { id, label }`;
+  }
+  const seen = new Set();
+  let fillableAbove = 0;
+  for (const row of rows) {
+    if (!row || typeof row.id !== 'string' || !row.id) {
+      return `scorecard "${id}": every row needs an "id"`;
+    }
+    if (typeof row.label !== 'string' || !row.label) {
+      return `scorecard "${id}": row "${row.id}" needs a "label"`;
+    }
+    if (row.hint !== undefined && typeof row.hint !== 'string') {
+      return `scorecard "${id}": row "${row.id}" has a "hint" that is not a string`;
+    }
+    if (seen.has(row.id)) {
+      return `scorecard "${id}": duplicate row id "${row.id}"`;
+    }
+    seen.add(row.id);
+    if (row.sum === true) {
+      if (fillableAbove === 0) {
+        return `scorecard "${id}": sum row "${row.id}" has no fillable rows above it to sum`;
+      }
+    } else {
+      fillableAbove++;
+    }
+  }
+  return null;
+}
+
+// The name a seat goes by in generated text: the claiming username once
+// claimed, else the seat's configured label.
+function seatDisplayName(state, seatId) {
+  const seat = state && state.seats ? state.seats[seatId] : null;
+  if (!seat) return seatId;
+  return seat.username || seat.label || seatId;
+}
+
 function describeLocation(state, loc) {
   const comp = state.components[loc.component];
   const name = comp ? displayComponentLabel(state, comp) : loc.component;
@@ -257,7 +423,7 @@ function checkLocation(state, loc) {
   }
   const comp = state.components[loc.component];
   if (!comp) return `unknown component "${loc.component}"`;
-  if (comp.kind === 'supply' || comp.kind === 'counter' || comp.kind === 'board') {
+  if (comp.kind === 'supply' || comp.kind === 'counter' || comp.kind === 'board' || comp.kind === 'scorecard') {
     return `pieces cannot be placed in a ${comp.kind} ("${comp.id}")`;
   }
   if (comp.kind === 'grid') {
@@ -282,7 +448,7 @@ export function applyEvent(state, event) {
     const c = payload.component;
     if (!c || !c.id) return fail('component_added needs a component with an "id"');
     if (!COMPONENT_KINDS.has(c.kind)) {
-      return fail(`unknown component kind "${c.kind}" (board | grid | zone | supply | counter)`);
+      return fail(`unknown component kind "${c.kind}" (board | grid | zone | supply | counter | scorecard)`);
     }
     if (c.kind === 'board') {
       // A board is a display surface other components are placed on (each
@@ -318,6 +484,8 @@ export function applyEvent(state, event) {
           if (!p || !p.label) {
             return fail(`supply "${c.id}": every prototype in the "pieces" stack needs a "label"`);
           }
+          const ferr = facesError(p);
+          if (ferr) return fail(`supply "${c.id}": ${ferr}`);
         }
         if (!c.piece || !c.piece.label) {
           return fail(`supply "${c.id}" needs a "piece" with a "label" (the stack's display/back prototype)`);
@@ -325,6 +493,8 @@ export function applyEvent(state, event) {
         comp.remaining = c.pieces.length;
       } else {
         if (!c.piece || !c.piece.label) return fail(`supply "${c.id}" needs a "piece" with a "label"`);
+        const ferr = facesError(c.piece);
+        if (ferr) return fail(`supply "${c.id}": ${ferr}`);
         if (!Number.isInteger(c.count) || c.count < 1) {
           return fail(`supply "${c.id}" needs a positive integer "count"`);
         }
@@ -333,6 +503,14 @@ export function applyEvent(state, event) {
     }
     if (c.kind === 'counter') {
       comp.value = typeof c.value === 'number' ? c.value : 0;
+    }
+    if (c.kind === 'scorecard') {
+      const rerr = scorecardRowsError(c.id, c.rows);
+      if (rerr) return fail(rerr);
+      // The cell state: rowId -> seatId -> text, filled by
+      // scorecard_cell_set movements as the game goes. A fresh card is
+      // blank — no totals are stored here (sum rows are display-time).
+      comp.cells = {};
     }
     state.components[c.id] = comp;
     state.eventCount++;
@@ -383,7 +561,7 @@ export function applyEvent(state, event) {
     // and any other fields a setup declared, e.g. a card's bonus/points/
     // cost). The engine copies them opaquely and never interprets them;
     // they exist so the renderer (and the GM) can see what the piece is.
-    state.pieces[pieceId] = {
+    const piece = {
       ...structuredClone(proto),
       id: pieceId,
       label: proto.label,
@@ -391,6 +569,17 @@ export function applyEvent(state, event) {
       fromSupply,
       location: payload.to,
     };
+    // A die starts on the face its prototype declares (`face`, an
+    // index into `faces`), or on the first face when it declares none
+    // — the field is normalised here so every die in state always has
+    // a valid current face for the renderer to show.
+    if (isDiePiece(piece)) {
+      piece.face =
+        Number.isInteger(proto.face) && proto.face >= 0 && proto.face < piece.faces.length
+          ? proto.face
+          : 0;
+    }
+    state.pieces[pieceId] = piece;
     payload.pieceId = pieceId; // enrich: the ledger names the piece it created
     state.eventCount++;
     return {
@@ -440,6 +629,73 @@ export function applyEvent(state, event) {
     };
   }
 
+  // --- dice_rolled -----------------------------------------------------------
+  // Records the outcome of a roll: each named die (which must be a die
+  // sitting in the named zone) is set to the face index the action
+  // carries. The action only ever enters a ledger through the server's
+  // roll operation (rollDiceInZone), which generated the results with
+  // server-side randomness — folding it here is deterministic, like
+  // every other movement, so replay, playback and the optimistic fold
+  // all land on exactly the recorded faces.
+  //
+  // The dump: when the action carries rollsInto (stamped by the roll
+  // operation from the zone's own config), every rolled die ALSO moves
+  // into that zone in the same fold — re-facing and travelling are one
+  // atomic step, so the entry's prevState restores both the cup and
+  // the old faces when the roll is undone, and playback's fold shows
+  // the dice landing in the tray with their new faces showing.
+  if (type === 'dice_rolled') {
+    const zoneId = payload.zone;
+    const comp = state.components[zoneId];
+    if (!comp) return fail(`unknown component "${zoneId}"`);
+    if (comp.kind !== 'zone') {
+      return fail(`dice can only be rolled in a zone — "${zoneId}" is a ${comp.kind}`);
+    }
+    if (!Array.isArray(payload.rolls) || payload.rolls.length === 0) {
+      return fail('dice_rolled needs a non-empty "rolls" list of { pieceId, face }');
+    }
+    let dumpInto = null;
+    if (payload.rollsInto != null) {
+      dumpInto = state.components[payload.rollsInto];
+      if (!dumpInto) {
+        return fail(`the roll dumps into "${payload.rollsInto}", which does not exist`);
+      }
+      if (dumpInto.kind !== 'zone') {
+        return fail(`the roll dumps into "${payload.rollsInto}", which is a ${dumpInto.kind}, not a zone`);
+      }
+    }
+    const seen = new Set();
+    const labels = [];
+    for (const r of payload.rolls) {
+      if (!r || typeof r.pieceId !== 'string') return fail('each roll needs a "pieceId"');
+      if (seen.has(r.pieceId)) return fail(`die "${r.pieceId}" is rolled twice in one roll`);
+      seen.add(r.pieceId);
+      const piece = state.pieces[r.pieceId];
+      if (!piece) return fail(`unknown piece "${r.pieceId}"`);
+      if (!isDiePiece(piece)) {
+        return fail(`piece "${r.pieceId}" is not a die — it declares no faces`);
+      }
+      if (!piece.location || piece.location.component !== zoneId) {
+        return fail(`die "${r.pieceId}" is not in ${displayComponentLabel(state, comp)}`);
+      }
+      if (!Number.isInteger(r.face) || r.face < 0 || r.face >= piece.faces.length) {
+        return fail(`face ${r.face} is out of range for die "${r.pieceId}"`);
+      }
+      piece.face = r.face;
+      if (dumpInto) piece.location = { component: dumpInto.id };
+      labels.push(dieFaceLabel(piece.faces[r.face]));
+    }
+    state.eventCount++;
+    const noun = labels.length === 1 ? 'die' : 'dice';
+    return {
+      ok: true,
+      text: dumpInto
+        ? `${actor} rolled ${labels.length} ${noun} in ${displayComponentLabel(state, comp)} ` +
+          `and dumped ${labels.length === 1 ? 'it' : 'them'} into ${displayComponentLabel(state, dumpInto)}: ${labels.join(', ')}`
+        : `${actor} rolled ${labels.length} ${noun} in ${displayComponentLabel(state, comp)}: ${labels.join(', ')}`,
+    };
+  }
+
   // --- counter_changed ------------------------------------------------------------
   if (type === 'counter_changed') {
     const comp = state.components[payload.counterId];
@@ -463,6 +719,56 @@ export function applyEvent(state, event) {
         typeof payload.value === 'number'
           ? `${actor} set counter "${displayComponentLabel(state, comp)}" to ${next} (was ${was})`
           : `${actor} changed counter "${displayComponentLabel(state, comp)}" by ${payload.delta > 0 ? '+' : ''}${payload.delta} → ${next}`,
+    };
+  }
+
+  // --- scorecard_cell_set ---------------------------------------------------------
+  // One cell of a scorecard now holds this text for this seat's column.
+  // The text is FREE text (a score, a dash, a note) — the engine stores
+  // it verbatim and never validates it as a number; sum rows are a
+  // display-time computation over these cells and are not editable.
+  // Clearing a cell is setting it to the empty string.
+  if (type === 'scorecard_cell_set') {
+    const comp = state.components[payload.scorecardId];
+    if (!comp || comp.kind !== 'scorecard') {
+      return fail(`unknown scorecard "${payload.scorecardId}"`);
+    }
+    const row = (comp.rows || []).find((r) => r.id === payload.row);
+    if (!row) {
+      return fail(`scorecard "${comp.id}" has no row "${payload.row}"`);
+    }
+    if (row.sum === true) {
+      return fail(`row "${row.label}" of scorecard "${comp.id}" is a sum row — it is computed from the cells above it, not filled in`);
+    }
+    if (!state.seats[payload.seat]) {
+      return fail(`unknown seat "${payload.seat}"`);
+    }
+    if (typeof payload.text !== 'string') {
+      return fail('scorecard_cell_set needs a string "text" (use "" to clear the cell)');
+    }
+    const cells = comp.cells || (comp.cells = {});
+    const was =
+      cells[payload.row] && typeof cells[payload.row][payload.seat] === 'string'
+        ? cells[payload.row][payload.seat]
+        : null;
+    payload.was = was; // enrich: the ledger records what the cell held before
+    if (payload.text === '') {
+      if (cells[payload.row]) {
+        delete cells[payload.row][payload.seat];
+        if (Object.keys(cells[payload.row]).length === 0) delete cells[payload.row];
+      }
+    } else {
+      (cells[payload.row] = cells[payload.row] || {})[payload.seat] = payload.text;
+    }
+    state.eventCount++;
+    const who = seatDisplayName(state, payload.seat);
+    return {
+      ok: true,
+      text:
+        payload.text === ''
+          ? `${actor} cleared "${row.label}" for ${who} on ${displayComponentLabel(state, comp)}`
+          : `${actor} set "${row.label}" for ${who} on ${displayComponentLabel(state, comp)} to "${payload.text}"` +
+            (was ? ` (was "${was}")` : ''),
     };
   }
 
@@ -514,11 +820,37 @@ export function applyEvent(state, event) {
 // Runtime: stored current state + per-turn ledger + idempotency keys
 // ---------------------------------------------------------------------------
 
+// Ledger checkpointing (Tyler's decision, 15 Dec 2026): a full prevState
+// snapshot is ~45 KB on Splendor, so storing one on EVERY entry made a
+// 205-entry game ~9 MB of snapshots preserving ~0.4 MB of moves — and it
+// was a stored snapshot's size that burst the single-value storage limit
+// behind the SQLITE_TOOBIG incident. Now an entry stores its snapshot
+// ONLY at a checkpoint: every LEDGER_CHECKPOINT_EVERY entries, counting
+// from entry 0 (the setup entry, always a checkpoint). Every other
+// entry's before-state is reconstructed by stateAtEntry (below) from
+// the nearest checkpoint plus the recorded actions — server-side only;
+// clients keep receiving a snapshot on every served entry, attached at
+// read time by redactEntry.
+export const LEDGER_CHECKPOINT_EVERY = 20;
+
+function isCheckpointIndex(index) {
+  return index % LEDGER_CHECKPOINT_EVERY === 0;
+}
+
+// The prevState field for an entry opening at `seq`: the snapshot itself
+// at a checkpoint, nothing at all (not even an undefined field) elsewhere.
+function openSnapshot(runtime, seq) {
+  return isCheckpointIndex(seq)
+    ? { prevState: structuredClone(runtime.state) }
+    : {};
+}
+
 function newEntry(runtime, actor, at) {
+  const seq = runtime.entries.length;
   return {
-    seq: runtime.entries.length,
+    seq,
     actor,
-    prevState: structuredClone(runtime.state), // snapshot at the moment the turn opens
+    ...openSnapshot(runtime, seq), // snapshot at the moment the turn opens (checkpoints only)
     actions: [],
     openedAt: at,
     closedAt: null,
@@ -534,6 +866,43 @@ function closeEntry(runtime, entry, actor, at) {
   if (runtime.openEntry === entry) runtime.openEntry = null;
 }
 
+// Fisher–Yates shuffle of a copy (the input array is never mutated).
+function shuffledCopy(items) {
+  const arr = items.slice();
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+// The setup script as it applies to a NEW table: identical to the file,
+// except that a stack supply declaring `shuffle: true` gets its contents
+// randomised (on a cloned event — the shared setup object is never
+// mutated). Because the deal is the script's own spawns from the stack,
+// shuffling the stack before the script runs deals random cards into
+// the slots and leaves the rest of the deck in random order, with the
+// full set preserved exactly. No declaration → the events pass through
+// untouched and creation stays deterministic.
+export function shuffledSetupEvents(events) {
+  let any = false;
+  const out = (events || []).map((ev) => {
+    const c = ev && ev.payload && ev.payload.component;
+    if (ev.type === 'component_added' && c && c.shuffle === true && Array.isArray(c.pieces)) {
+      any = true;
+      return {
+        ...ev,
+        payload: {
+          ...ev.payload,
+          component: { ...c, pieces: shuffledCopy(c.pieces) },
+        },
+      };
+    }
+    return ev;
+  });
+  return any ? out : events || [];
+}
+
 // Creates a runtime for a new table: an empty current state with the setup
 // script applied. The setup movements form the ledger's first entry (actor
 // "setup"), closed immediately — the script is a completed turn of setup.
@@ -547,10 +916,15 @@ export function createRuntime(setup, tableId, config) {
     pending: [], // GM tables: pending/rejected turn entries (not public)
     nextPendingSeq: 1,
     pendingVersion: 0, // bumped on any pending mutation (poll change signal)
+    sealedRolls: [], // GM tables: server-generated rolls awaiting (or spent
+    //                  by) a submitted turn — see sealRoll. NOT ledger
+    //                  entries: invisible to everyone but the roller and
+    //                  the GM until the turn containing them is approved.
+    nextSealedRollSeq: 1,
     idem: {},
     nextActionSeq: 0,
   };
-  for (const ev of setup.events || []) {
+  for (const ev of shuffledSetupEvents(setup.events)) {
     const r = appendAction(runtime, { type: ev.type, actor: 'setup', payload: ev.payload || {} });
     if (!r.ok) throw new Error(`setup "${setup.id}" failed at "${ev.type}": ${r.error}`);
   }
@@ -562,7 +936,7 @@ export function createRuntime(setup, tableId, config) {
 // as-is — restoring never replays the ledger.
 export function restoreRuntime(setup, saved) {
   const entries = saved.entries || [];
-  return {
+  const runtime = {
     setup,
     // Tables persisted before GM tables existed have no config/pending —
     // they restore as open tables with nothing pending.
@@ -573,9 +947,50 @@ export function restoreRuntime(setup, saved) {
     pending: saved.pending || [],
     nextPendingSeq: saved.nextPendingSeq || 1,
     pendingVersion: saved.pendingVersion || 0,
+    // Tables persisted before sealed rolls existed restore with none.
+    sealedRolls: saved.sealedRolls || [],
+    nextSealedRollSeq: saved.nextSealedRollSeq || 1,
     idem: saved.idem || {},
     nextActionSeq: saved.nextActionSeq || 0,
   };
+  migrateLedgerCheckpoints(runtime);
+  return runtime;
+}
+
+// Derive-then-drop migration for tables saved before checkpointing, when
+// every entry carried a full prevState: rebuild each non-checkpoint
+// entry's snapshot from its checkpoint chain and compare it against the
+// stored one; only when EVERY comparison holds are the redundant
+// snapshots dropped. Any mismatch keeps the stored data untouched (the
+// snapshots remain the source of truth — stateAtEntry's fallback scan
+// reads them) and the table simply stays in the old shape; nothing is
+// ever discarded on a table whose chain does not verify. Gameplay state
+// is not touched either way: this is storage shape only, and the caller
+// persists the slimmed shape on its next save.
+function migrateLedgerCheckpoints(runtime) {
+  const entries = runtime.entries;
+  let candidates = 0;
+  for (let i = 0; i < entries.length; i++) {
+    if (!isCheckpointIndex(i) && entries[i].prevState) candidates++;
+  }
+  if (candidates === 0) return; // already checkpoint-shaped (or nothing stored)
+  for (let i = 0; i < entries.length; i++) {
+    if (isCheckpointIndex(i) || !entries[i].prevState) continue;
+    // Rebuild from the checkpoint at the head of this entry's interval
+    // DIRECTLY (not via stateAtEntry, whose fallback would find the very
+    // snapshot under test and make the comparison vacuous).
+    const rebuilt = rebuildFromCheckpoint(entries, i);
+    if (!rebuilt || canonicalJson(rebuilt) !== canonicalJson(entries[i].prevState)) {
+      console.warn(
+        `bgs: ledger checkpoint migration skipped for table ${runtime.state && runtime.state.tableId}: ` +
+        `entry ${i} does not reconstruct from its checkpoint; stored snapshots kept`
+      );
+      return;
+    }
+  }
+  for (let i = 0; i < entries.length; i++) {
+    if (!isCheckpointIndex(i)) delete entries[i].prevState;
+  }
 }
 
 // Appends a seat claim as a standalone ADMIN entry: a single-action ledger
@@ -602,7 +1017,7 @@ function appendAdminAction(runtime, input, key, at) {
   const entry = {
     seq: runtime.entries.length,
     actor,
-    prevState: structuredClone(runtime.state),
+    ...openSnapshot(runtime, runtime.entries.length),
     actions: [action],
     openedAt: at,
     closedAt: at,
@@ -615,6 +1030,351 @@ function appendAdminAction(runtime, input, key, at) {
   runtime.nextActionSeq++;
   if (key) runtime.idem[key] = { actionSeq: action.seq, entrySeq: entry.seq };
   return { ok: true, seq: action.seq, entrySeq: entry.seq, admin: true };
+}
+
+// Appends a standalone ledger entry holding a single annotation — the
+// same entry mechanics as an admin action (opened and closed in the
+// same instant; the currently open entry is never opened, closed or
+// merged into), but authored as a plain public note rather than table
+// bookkeeping. Used for server-generated beats that must be visible to
+// the whole table the moment they happen: a player's turn submission
+// on a GM table ("<actor> submitted a move", signal 'turn_submitted').
+// The annotation's only state effect is the universal eventCount bump
+// and it carries no piece data, so the note can never disturb the
+// pending turn it announces: approval folds that turn in after it,
+// rejection leaves the note standing, and undoing the note (the GM's
+// alone on a GM table, like every undo there) restores exactly the
+// pre-note state and never touches the pending entry.
+function appendLedgerNote(runtime, { actor, text, signal, at }) {
+  const action = {
+    seq: runtime.nextActionSeq,
+    entrySeq: runtime.entries.length,
+    id: `evt-${runtime.nextActionSeq}`,
+    key: null,
+    type: 'annotation',
+    actor,
+    payload: signal ? { text, signal } : { text },
+    at,
+  };
+  const draft = structuredClone(runtime.state);
+  const res = applyEvent(draft, action);
+  if (!res.ok) return { ok: false, error: res.error };
+  action.text = res.text;
+  const entry = {
+    seq: runtime.entries.length,
+    actor,
+    ...openSnapshot(runtime, runtime.entries.length),
+    actions: [action],
+    openedAt: at,
+    closedAt: at,
+    closedBy: actor,
+    open: false,
+  };
+  runtime.entries.push(entry);
+  runtime.state = draft;
+  runtime.nextActionSeq++;
+  return { ok: true, entrySeq: entry.seq };
+}
+
+// ---------------------------------------------------------------------------
+// Rolling the dice — an API operation (like endTurn), not a movement a
+// client appends. There are two roll operations, and which one a
+// request gets depends on the table (rollIsSealed below — the one
+// decision, shared by both servers' /roll routes):
+//
+//   - PUBLIC rolls (rollDiceInZone): every table that is not GM-run,
+//     and the GM's own rolls anywhere. The server finds every die in
+//     the named zone, generates each die's new face with server-side
+//     randomness, and appends the outcome as a STANDALONE ledger entry
+//     (the entry mechanics of a ledger note: opened and closed in the
+//     same instant; the currently open entry is never opened, closed
+//     or merged into). The entry is deliberately NOT flagged admin —
+//     a roll is a public fact of the game that other players watch
+//     land (playback included), not table bookkeeping.
+//
+//   - SEALED rolls (sealRoll): a PLAYER's roll on a GM-run table.
+//     Tyler's turn-privacy rule (15 Dec 2026): "The other player
+//     shouldn't see everything until the turn submitted. It's the
+//     animations that should do the job of showing what happened."
+//     A player's whole turn — dice included — is private until they
+//     submit it, so a mid-draft roll cannot land publicly the moment
+//     it happens (an earlier build did exactly that, with instant die
+//     moves alongside; Tyler reversed it the same day). But the faces
+//     still cannot be client-generated or quietly discarded, so the
+//     server generates them at roll time and keeps a SEALED RECORD on
+//     the runtime: visible at once to the roller and to the GM (state
+//     reads carry it to exactly those two), invisible to everyone
+//     else — no faces, no positions, no count. The record is
+//     permanent: discarding the draft does not delete it, so fishing
+//     for a better roll is always visible to the GM. The roll enters
+//     the public ledger only when the turn containing it is submitted
+//     (by reference — see submitTurnBatch) and approved: it then
+//     materialises as an ordinary dice_rolled action in its sequence
+//     position, carrying exactly the faces recorded here, and the
+//     other players' clients play the turn back — dump, holds, score
+//     — which is how they learn what happened.
+//
+// When the named zone declares rollsInto, a roll is also the dump:
+// the same step moves every rolled die into the target zone as it
+// re-faces them (see the dice_rolled fold). A zone without rollsInto
+// keeps faces changing in place. For a sealed roll the dump is
+// resolved from the cup's config at seal time and recorded on the
+// record; it takes effect (in the roller's draft first, publicly on
+// approval) when the materialised action folds.
+//
+// A zone declaring `roll: false` offers no roll at all: BOTH
+// operations refuse it, however many dice it holds (the client half
+// of the same declaration simply never renders its Roll control).
+// ---------------------------------------------------------------------------
+
+// Does a roll by `actor` at this table seal instead of landing
+// publicly? A player's roll on a GM-run table seals; the GM's own
+// rolls, and every roll on an open table, are public. This is the
+// one place the decision lives — both servers' /roll routes ask it.
+export function rollIsSealed(runtime, actor) {
+  const cfg = runtime.config || {};
+  return !!(cfg.gm && actor && actor !== cfg.gmUsername);
+}
+
+// Records an already-decided roll as a standalone entry. This helper
+// generates NO randomness — its callers decide the results:
+// rollDiceInZone (server-side, at the moment of the roll) and foldLog
+// (replaying the recorded results when rebuilding a table).
+//
+// The dump target is read from the rolled zone's own config at this
+// moment and stamped into the action: component config never changes
+// after setup, so the live roll, foldLog's replay and every later
+// re-read of the recorded action all agree on where the dice landed.
+function appendRoll(runtime, { actor, zone, rolls, key, at }) {
+  const zoneComp = runtime.state.components[zone];
+  const rollsInto =
+    zoneComp && typeof zoneComp.rollsInto === 'string' && zoneComp.rollsInto
+      ? zoneComp.rollsInto
+      : null;
+  const action = {
+    seq: runtime.nextActionSeq,
+    entrySeq: runtime.entries.length,
+    id: key || `evt-${runtime.nextActionSeq}`,
+    key: key || null,
+    type: 'dice_rolled',
+    actor,
+    payload: {
+      zone,
+      ...(rollsInto ? { rollsInto } : {}),
+      rolls: rolls.map((r) => ({ pieceId: r.pieceId, face: r.face })),
+    },
+    at,
+  };
+  const draft = structuredClone(runtime.state);
+  const res = applyEvent(draft, action);
+  if (!res.ok) return { ok: false, error: res.error };
+  action.text = res.text;
+  const entry = {
+    seq: runtime.entries.length,
+    actor,
+    ...openSnapshot(runtime, runtime.entries.length),
+    actions: [action],
+    openedAt: at,
+    closedAt: at,
+    closedBy: actor,
+    open: false,
+  };
+  runtime.entries.push(entry);
+  runtime.state = draft;
+  runtime.nextActionSeq++;
+  if (key) runtime.idem[key] = { rollEntrySeq: entry.seq, actionSeq: action.seq, entrySeq: entry.seq };
+  return {
+    ok: true,
+    seq: action.seq,
+    entrySeq: entry.seq,
+    rolls: action.payload.rolls.map((r) => {
+      const piece = runtime.state.pieces[r.pieceId];
+      return { pieceId: r.pieceId, face: r.face, label: dieFaceLabel(piece.faces[r.face]) };
+    }),
+  };
+}
+
+// POST /api/tables/:id/roll — body { actor, zone, idempotencyKey }.
+// Rolls every die currently in the named zone, PUBLICLY: the outcome
+// lands in the ledger at once. This is the roll for open tables and
+// for the GM's own rolls; a PLAYER's roll on a GM-run table seals
+// instead (sealRoll) — the routes branch on rollIsSealed, and this
+// operation refuses that case outright so no caller can make a
+// player's GM-table roll public by mistake. A zone with no dice is
+// refused cleanly; dice outside the zone are never touched.
+export function rollDiceInZone(runtime, input = {}) {
+  const key = input.idempotencyKey || null;
+  if (key && runtime.idem[key]) {
+    // A retried request returns the original roll — never a re-roll.
+    const rec = runtime.idem[key];
+    const entrySeq = rec.rollEntrySeq != null ? rec.rollEntrySeq : rec.entrySeq;
+    const entry = entrySeq != null ? runtime.entries[entrySeq] : null;
+    const action = entry && entry.actions.find((a) => a.type === 'dice_rolled');
+    if (action) {
+      return {
+        ok: true,
+        duplicate: true,
+        seq: action.seq,
+        entrySeq: entry.seq,
+        rolls: action.payload.rolls.map((r) => {
+          const piece = runtime.state.pieces[r.pieceId];
+          return {
+            pieceId: r.pieceId,
+            face: r.face,
+            label: piece && isDiePiece(piece) ? dieFaceLabel(piece.faces[r.face]) : String(r.face),
+          };
+        }),
+      };
+    }
+    // The key names something that is not a roll (a reused key — a
+    // client bug): fall through and treat the request as new.
+  }
+  if (!input.actor) return fail('a dice roll needs an "actor" (a username)');
+  if (rollIsSealed(runtime, input.actor)) {
+    return fail(
+      'at a GM-run table a player\'s roll is sealed — it is recorded by the sealed roll ' +
+        'operation and enters the turn by reference at submission, so the other players ' +
+        'see nothing of it until the turn is approved'
+    );
+  }
+  const comp = runtime.state.components[input.zone];
+  if (!comp) return fail(`unknown component "${input.zone}"`);
+  if (comp.kind !== 'zone') {
+    return fail(`dice can only be rolled in a zone — "${input.zone}" is a ${comp.kind}`);
+  }
+  if (comp.roll === false) {
+    return fail(`dice cannot be rolled in ${displayComponentLabel(runtime.state, comp)} — the zone declares roll: false, so it offers no roll`);
+  }
+  const dice = Object.values(runtime.state.pieces).filter(
+    (p) => p.location && p.location.component === input.zone && isDiePiece(p)
+  );
+  if (dice.length === 0) {
+    return fail(`no dice in ${displayComponentLabel(runtime.state, comp)} to roll`);
+  }
+  const rolls = dice.map((p) => ({
+    pieceId: p.id,
+    face: Math.floor(Math.random() * p.faces.length),
+  }));
+  return appendRoll(runtime, {
+    actor: input.actor,
+    zone: input.zone,
+    rolls,
+    key,
+    at: input.at || Date.now(),
+  });
+}
+
+// A sealed roll — a PLAYER's roll on a GM-run table, made mid-draft.
+// Input: { actor, zone, pieceIds?, idempotencyKey, at? }.
+//
+// The request names the zone and the dice currently in it PER THE
+// PLAYER'S LOCAL DRAFT (pieceIds) — the server cannot see the draft,
+// and the dice may still sit elsewhere in the public state (the tray
+// from the last approved turn, say, with the move into the cup itself
+// part of the draft). When pieceIds is omitted, the dice in the zone
+// in the CURRENT state are rolled (the two agree whenever no draft
+// movement precedes the roll). The server generates each face NOW,
+// resolves the zone's rollsInto dump target from the setup config, and
+// stores the record on the runtime — NOTHING in the public state
+// changes and NOTHING is appended to the public ledger. The faces go
+// back to the roller only; state reads surface the record to the
+// roller and the GM and to no one else (see visibleSealedRolls).
+//
+// The record is permanent: it survives the draft being discarded or
+// the turn being rejected, and it is spent exactly once — when a
+// submitted turn referencing it is accepted (submitTurnBatch marks
+// it consumed). Idempotent per idempotencyKey: a retried request
+// returns the original record, never a re-roll.
+export function sealRoll(runtime, input = {}) {
+  const cfg = runtime.config || {};
+  if (!cfg.gm) {
+    return fail('sealed rolls belong to GM-run tables — on an open table a roll is public the moment it happens');
+  }
+  if (!input.actor) return fail('a sealed roll needs an "actor" (a username)');
+  if (input.actor === cfg.gmUsername) {
+    return fail('the GM does not draft turns — the GM\'s rolls are public, made with the roll operation');
+  }
+  const key = input.idempotencyKey || null;
+  if (key && runtime.idem[key] && runtime.idem[key].sealedRollId) {
+    const rec = (runtime.sealedRolls || []).find((r) => r.rollId === runtime.idem[key].sealedRollId);
+    if (rec) {
+      return {
+        ok: true,
+        duplicate: true,
+        sealed: true,
+        rollId: rec.rollId,
+        zone: rec.zone,
+        rollsInto: rec.rollsInto,
+        rolls: rec.results.map((r) => sealedRollResult(runtime, r)),
+      };
+    }
+    // The key names something that is not a sealed roll (a reused
+    // key — a client bug): fall through and treat the request as new.
+  }
+  const comp = runtime.state.components[input.zone];
+  if (!comp) return fail(`unknown component "${input.zone}"`);
+  if (comp.kind !== 'zone') {
+    return fail(`dice can only be rolled in a zone — "${input.zone}" is a ${comp.kind}`);
+  }
+  if (comp.roll === false) {
+    return fail(`dice cannot be rolled in ${displayComponentLabel(runtime.state, comp)} — the zone declares roll: false, so it offers no roll`);
+  }
+  let ids = input.pieceIds;
+  if (ids == null) {
+    ids = Object.values(runtime.state.pieces)
+      .filter((p) => p.location && p.location.component === input.zone && isDiePiece(p))
+      .map((p) => p.id);
+  }
+  if (!Array.isArray(ids) || ids.length === 0) {
+    return fail(`no dice in ${displayComponentLabel(runtime.state, comp)} to roll`);
+  }
+  const seen = new Set();
+  const results = [];
+  for (const id of ids) {
+    if (typeof id !== 'string' || seen.has(id)) {
+      return fail('a sealed roll names each die once — the dice ids must be distinct strings');
+    }
+    seen.add(id);
+    const piece = runtime.state.pieces[id];
+    if (!piece) return fail(`unknown piece "${id}"`);
+    if (!isDiePiece(piece)) {
+      return fail(`piece "${id}" is not a die — it declares no faces`);
+    }
+    results.push({ pieceId: id, face: Math.floor(Math.random() * piece.faces.length) });
+  }
+  const record = {
+    rollId: `roll-${runtime.nextSealedRollSeq++}`,
+    actor: input.actor,
+    zone: input.zone,
+    rollsInto:
+      typeof comp.rollsInto === 'string' && comp.rollsInto ? comp.rollsInto : null,
+    results,
+    createdAt: input.at || Date.now(),
+    consumed: false,
+    consumedBy: null,
+    key,
+  };
+  runtime.sealedRolls.push(record);
+  if (key) runtime.idem[key] = { sealedRollId: record.rollId };
+  return {
+    ok: true,
+    sealed: true,
+    rollId: record.rollId,
+    zone: record.zone,
+    rollsInto: record.rollsInto,
+    rolls: record.results.map((r) => sealedRollResult(runtime, r)),
+  };
+}
+
+// One sealed result as the roller (or GM) reads it back: the recorded
+// face index plus its label, resolved from the die's own face list.
+function sealedRollResult(runtime, r) {
+  const piece = runtime.state.pieces[r.pieceId];
+  return {
+    pieceId: r.pieceId,
+    face: r.face,
+    label: piece && isDiePiece(piece) ? dieFaceLabel(piece.faces[r.face]) : String(r.face),
+  };
 }
 
 // RETIRED (14 Dec 2026): appends a movement to the actor's PENDING turn
@@ -638,6 +1398,9 @@ function appendPendingAction(runtime, input, key, at) {
     pending = {
       id: `pending-${runtime.nextPendingSeq++}`,
       actor,
+      // Pending entries ALWAYS carry their snapshot (checkpointing does
+      // not apply): it is the state the batch folded over, which a GM
+      // undo can make underivable from the ledger chain.
       prevState: structuredClone(runtime.state),
       actions: [],
       openedAt: at,
@@ -701,6 +1464,13 @@ export function appendAction(runtime, input) {
   }
   if (!EVENT_TYPES.has(input.type)) {
     return fail(`unknown event type "${input.type}"`);
+  }
+  if (input.type === 'dice_rolled') {
+    // A roll's results are generated by the server at roll time
+    // (rollDiceInZone). Accepting a client-posted dice_rolled would let
+    // the client choose the faces — the one thing the dice model
+    // exists to prevent.
+    return fail('dice rolls are made with the roll operation (POST /api/tables/:id/roll) — the server generates the results');
   }
   if (!input.actor) return fail('an action needs an "actor" (a username)');
   const actor = input.actor;
@@ -810,6 +1580,15 @@ export function endTurn(runtime, input = {}) {
     pending.closedBy = input.actor;
     runtime.pendingVersion++;
     if (key) runtime.idem[key] = { endTurnPending: pending.id };
+    // Closing a pending draft IS a submission (the legacy path to the
+    // same fact submitTurnBatch announces): the table gets the same
+    // public note, so no submission is ever silent.
+    appendLedgerNote(runtime, {
+      actor: input.actor,
+      text: `${input.actor} submitted a move`,
+      signal: 'turn_submitted',
+      at: pending.closedAt,
+    });
     return { ok: true, closedEntrySeq: null, closedPendingId: pending.id };
   }
   const entry = runtime.openEntry;
@@ -844,6 +1623,28 @@ export function endTurn(runtime, input = {}) {
 // the actor may not already have one waiting; and play must have been
 // passed to the actor (the current_turn marker). Idempotent per
 // idempotencyKey: a repeated submission returns the original pendingId.
+// A successful submission also appends a public ledger note —
+// "<actor> submitted a move" (signal 'turn_submitted') — so the rest
+// of the table sees the beat immediately; the note survives the
+// pending turn's approval or rejection unchanged.
+//
+// SEALED ROLLS IN A BATCH: a dice_rolled action enters a turn ONLY by
+// reference — its payload is { rollRef: '<rollId>' }, naming a sealed
+// roll the server recorded for this actor during their draft (see
+// sealRoll). The reference is validated (the record exists, belongs
+// to the submitter, is unspent, and is not spent twice by the same
+// batch) and EXPANDED at fold time into the full recorded action
+// (zone, dump target, the exact faces generated at roll time), so
+// the pending entry — and, on approval, the public ledger — carries
+// an ordinary dice_rolled action in its sequence position. A
+// dice_rolled carrying its own results, or a reference to another
+// player's roll, is a forgery and refuses the batch whole. The
+// records are marked consumed only once the whole batch has applied
+// and the pending entry exists; a refused batch spends nothing, and
+// the player's draft (roll references included) stays intact. A
+// turn the GM later REJECTS leaves its rolls consumed — the GM saw
+// them; the player rolls afresh for the resubmission, and the new
+// sealed records are equally visible to the GM.
 export function submitTurnBatch(runtime, input = {}) {
   const key = input.idempotencyKey || null;
   if (key && runtime.idem[key] && runtime.idem[key].submitBatch) {
@@ -862,12 +1663,41 @@ export function submitTurnBatch(runtime, input = {}) {
   if (!Array.isArray(actions) || actions.length === 0) {
     return fail('a submitted turn needs at least one action');
   }
+  // Sealed-roll references are validated up front, before any gate or
+  // fold: a batch may spend each of the ACTOR'S OWN unspent records
+  // at most once, and a dice_rolled may carry nothing but the
+  // reference — results of the submitter's own choosing are a
+  // forgery, exactly as they are everywhere else in the dice model.
+  const rollRefs = new Map(); // rollId -> sealed record
   for (const a of actions) {
     if (!a || !EVENT_TYPES.has(a.type)) {
       return fail(`unknown event type "${a && a.type}"`);
     }
     if (a.type === 'seat_claimed') {
       return fail('seat claims are table admin, not part of a turn — claim the seat directly');
+    }
+    if (a.type === 'dice_rolled') {
+      const payload = a.payload || {};
+      if (typeof payload.rollRef !== 'string' || !payload.rollRef || 'rolls' in payload) {
+        return fail(
+          'a roll enters a submitted turn only by reference — { rollRef: "<sealed roll id>" } ' +
+            'naming a roll the server recorded for you; results are never submitted directly'
+        );
+      }
+      const rec = (runtime.sealedRolls || []).find((r) => r.rollId === payload.rollRef);
+      if (!rec) {
+        return fail(`sealed roll "${payload.rollRef}" does not exist — rolls are recorded by the roll operation during your draft`);
+      }
+      if (rec.actor !== actor) {
+        return fail(`sealed roll "${payload.rollRef}" belongs to ${rec.actor} — a turn can only spend its own player's rolls`);
+      }
+      if (rec.consumed) {
+        return fail(`sealed roll "${payload.rollRef}" was already spent by ${rec.consumedBy} — it cannot enter a second turn`);
+      }
+      if (rollRefs.has(rec.rollId)) {
+        return fail(`sealed roll "${payload.rollRef}" is referenced twice in this turn — a roll can only be spent once`);
+      }
+      rollRefs.set(rec.rollId, rec);
     }
   }
   if (actions.some((a) => SEAT_GATED_TYPES.has(a.type)) && !holdsSeat(runtime.state, actor)) {
@@ -908,6 +1738,23 @@ export function submitTurnBatch(runtime, input = {}) {
   const applied = [];
   for (let i = 0; i < actions.length; i++) {
     const src = actions[i];
+    // A roll reference expands HERE, at its sequence position, into
+    // the full recorded action: the fold then checks it like any roll
+    // (the dice must be in the cup at this point of the turn — the
+    // batch's own earlier movements put them there) and the pending
+    // entry carries the real action, faces and all.
+    const srcPayload =
+      src.type === 'dice_rolled'
+        ? (() => {
+            const rec = rollRefs.get(src.payload.rollRef);
+            return {
+              zone: rec.zone,
+              ...(rec.rollsInto ? { rollsInto: rec.rollsInto } : {}),
+              rolls: structuredClone(rec.results),
+              rollRef: rec.rollId,
+            };
+          })()
+        : src.payload || {};
     const action = {
       seq: null,
       entrySeq: null,
@@ -916,7 +1763,7 @@ export function submitTurnBatch(runtime, input = {}) {
       key: src.key || null,
       type: src.type,
       actor,
-      payload: structuredClone(src.payload || {}),
+      payload: structuredClone(srcPayload),
       at: src.at || at,
     };
     const res = applyEvent(draft, action);
@@ -932,6 +1779,7 @@ export function submitTurnBatch(runtime, input = {}) {
   const pending = {
     id: pendingId,
     actor,
+    // Pending entries always carry their snapshot — see appendPendingAction.
     prevState: structuredClone(runtime.state),
     actions: applied,
     openedAt: applied[0].at,
@@ -943,7 +1791,27 @@ export function submitTurnBatch(runtime, input = {}) {
   runtime.pending.push(pending);
   runtime.nextPendingSeq++;
   runtime.pendingVersion++;
+  // The batch applied whole: its rolls are spent. (A refused batch
+  // returned earlier and spent nothing; a duplicate submission
+  // returned earlier still.)
+  for (const rec of rollRefs.values()) {
+    rec.consumed = true;
+    rec.consumedBy = pendingId;
+  }
   if (key) runtime.idem[key] = { submitBatch: pendingId };
+  // The submission itself is a public fact, announced the moment it
+  // lands: a standalone ledger note ("<actor> submitted a move",
+  // signal 'turn_submitted') so the table isn't staring at silence
+  // while the turn waits on the GM. The note names only the submitter
+  // — none of the turn's actions — and it records that a submission
+  // happened: approval and rejection both leave it standing. (A
+  // duplicate submission returns earlier and never re-announces.)
+  appendLedgerNote(runtime, {
+    actor,
+    text: `${actor} submitted a move`,
+    signal: 'turn_submitted',
+    at,
+  });
   return { ok: true, pendingId };
 }
 
@@ -994,7 +1862,7 @@ export function approveTurn(runtime, input = {}) {
   const entry = {
     seq: runtime.entries.length,
     actor: pending.actor,
-    prevState: structuredClone(runtime.state),
+    ...openSnapshot(runtime, runtime.entries.length),
     actions,
     openedAt: pending.openedAt,
     closedAt: at,
@@ -1060,10 +1928,96 @@ export function rejectTurn(runtime, input = {}) {
   return { ok: true, rejectedPendingId: pending.id };
 }
 
+// ---------------------------------------------------------------------------
+// Ledger checkpoints: deriving a before-state that is not stored
+// ---------------------------------------------------------------------------
+
+// Canonical JSON (keys sorted at every depth) — the deep-equality the
+// checkpoint migration and the determinism tests compare states with.
+export function canonicalJson(value) {
+  if (Array.isArray(value)) return '[' + value.map(canonicalJson).join(',') + ']';
+  if (value && typeof value === 'object') {
+    return (
+      '{' +
+      Object.keys(value)
+        .sort()
+        .map((k) => JSON.stringify(k) + ':' + canonicalJson(value[k]))
+        .join(',') +
+      '}'
+    );
+  }
+  return JSON.stringify(value) ?? 'null';
+}
+
+// Rebuilds the state at `index` STRICTLY from the checkpoint at the head
+// of its interval (index rounded down to a multiple of
+// LEDGER_CHECKPOINT_EVERY): clone that checkpoint's snapshot, then fold
+// the intervening entries' actions through the ordinary apply path.
+// Returns null when the checkpoint snapshot itself is absent (a table
+// whose storage predates entry 0 being a checkpoint — not expected).
+// The migration uses this directly so its verification cannot be
+// satisfied by the very snapshot it is checking.
+function rebuildFromCheckpoint(entries, index) {
+  const base = index - (index % LEDGER_CHECKPOINT_EVERY);
+  const snap = entries[base] && entries[base].prevState;
+  if (!snap) return null;
+  const state = structuredClone(snap);
+  for (let i = base; i < index; i++) {
+    for (const action of entries[i].actions) {
+      const res = applyEvent(state, structuredClone(action));
+      if (!res.ok) {
+        throw new Error(`checkpoint rebuild failed at entry ${i} action ${action.seq}: ${res.error}`);
+      }
+    }
+  }
+  return state;
+}
+
+// The state the ledger entry at `index` opened from — what every entry's
+// prevState used to store. Served from the stored snapshot when there is
+// one (a checkpoint, or any entry on a table whose migration has not
+// verified); otherwise rebuilt from the nearest checkpoint at or before
+// the point. `index` may equal entries.length, yielding the current
+// state (the state after the last entry). Reconstruction is exact
+// because actions record their outcomes: spawned piece ids are enriched
+// into the payload at append time, dice faces are recorded in the roll
+// action, drawn cards are the recorded stack pops — replaying a recorded
+// action through applyEvent lands on the recorded result, never a fresh
+// random one. Server-side only: clients never call this — reads attach
+// the result to the entries they serve (redactEntry).
+export function stateAtEntry(runtime, index) {
+  const entries = runtime.entries;
+  if (!Number.isInteger(index) || index < 0 || index > entries.length) {
+    throw new Error(`stateAtEntry: index ${index} out of range (ledger has ${entries.length} entries)`);
+  }
+  const stored = index < entries.length ? entries[index].prevState : null;
+  if (stored) return structuredClone(stored);
+  const rebuilt = rebuildFromCheckpoint(entries, index);
+  if (rebuilt) return rebuilt;
+  // Fallback for partial/legacy data: the nearest entry at or before the
+  // point that still carries a snapshot, replayed forward from there.
+  for (let j = Math.min(index, entries.length - 1); j >= 0; j--) {
+    if (!entries[j].prevState) continue;
+    const state = structuredClone(entries[j].prevState);
+    for (let i = j; i < index; i++) {
+      for (const action of entries[i].actions) {
+        const res = applyEvent(state, structuredClone(action));
+        if (!res.ok) {
+          throw new Error(`stateAtEntry fallback failed at entry ${i} action ${action.seq}: ${res.error}`);
+        }
+      }
+    }
+    return state;
+  }
+  throw new Error(`stateAtEntry: no checkpoint or snapshot at or before entry ${index}`);
+}
+
 // Reverts the most recent ledger entry (the open one if there is one, else
-// the last closed one): the current state becomes that entry's prevState and
-// the entry is dropped. This is the per-turn undo the prevState snapshots
-// exist for. The table setup entry cannot be undone.
+// the last closed one): the current state becomes the state that entry
+// opened from (stateAtEntry — stored on checkpoint entries, rebuilt from
+// the checkpoint chain elsewhere) and the entry is dropped. This is the
+// per-turn undo the before-states exist for. The table setup entry
+// cannot be undone.
 //
 // On a GM-run table undo is the GM's alone. A GM's entries are rulings —
 // approvals, annotations, pass-play markers — and an approved turn is a
@@ -1072,6 +2026,21 @@ export function rejectTurn(runtime, input = {}) {
 // turn marker (state, ledger and marker all restore from the entry's
 // prevState). Open tables keep the free behaviour: anyone may undo, as
 // with every other movement there.
+//
+// DICE TRANSPARENCY: a roll CAN be undone like any other entry — a
+// player who made a genuine mistake is not stuck with it (the faces
+// revert with the entry's prevState, as for any movement). But a chance
+// event must never vanish silently: undoing an entry that contains a
+// dice_rolled action appends a permanent ledger note (signal
+// 'roll_undone') naming the results that were reverted, so a
+// roll → undo → re-roll pattern is obvious to anyone reading the log,
+// GM included. On an open table a roll is a standalone entry, so
+// undoing a whole turn never touches it. On a GM table a roll that
+// materialised INSIDE an approved turn is part of that turn's entry
+// and reverts with it — the trace note is what keeps that honest —
+// while the SEALED RECORD behind it is never deleted or un-spent by
+// an undo: it stays on the runtime, marked consumed, for the GM to
+// see (sealRoll).
 export function undoLastEntry(runtime, input = {}) {
   const cfg = runtime.config;
   if (cfg && cfg.gm) {
@@ -1089,8 +2058,35 @@ export function undoLastEntry(runtime, input = {}) {
   if (target.actor === 'setup' && runtime.entries.length === 1) {
     return fail('the table setup cannot be undone');
   }
+  // If the entry being reverted contains a roll, capture the trace
+  // BEFORE the splice: the note's wording needs the zone's display
+  // label and each die's face labels, both read from the pre-undo
+  // state (the pieces and their face lists as the roll left them).
+  const undoActor = input.actor || target.actor;
+  const rollNotes = [];
+  for (const a of target.actions) {
+    if (a.type !== 'dice_rolled') continue;
+    const zoneComp = runtime.state.components[a.payload.zone];
+    const zoneLabel = zoneComp ? displayComponentLabel(runtime.state, zoneComp) : a.payload.zone;
+    const labels = (a.payload.rolls || []).map((r) => {
+      const piece = runtime.state.pieces[r.pieceId];
+      return piece && isDiePiece(piece) ? dieFaceLabel(piece.faces[r.face]) : String(r.face);
+    });
+    rollNotes.push({
+      actor: undoActor,
+      text:
+        `${undoActor} undid ${a.actor === undoActor ? 'their' : `${a.actor}'s`} roll ` +
+        `in ${zoneLabel} — the dice had shown ${labels.join(', ')}`,
+      signal: 'roll_undone',
+      at: input.at || Date.now(),
+    });
+  }
+  // The state the undone entry opened from, derived BEFORE the splice
+  // (a non-checkpoint entry stores no snapshot of its own — stateAtEntry
+  // rebuilds it from the nearest checkpoint).
+  const restored = stateAtEntry(runtime, runtime.entries.indexOf(target));
   runtime.entries.splice(runtime.entries.indexOf(target), 1);
-  runtime.state = structuredClone(target.prevState);
+  runtime.state = restored;
   runtime.openEntry = null;
   runtime.nextActionSeq = runtime.entries.reduce((n, e) => n + e.actions.length, 0);
   // Rebuild the idempotency map from the surviving actions (end_turn records
@@ -1107,15 +2103,32 @@ export function undoLastEntry(runtime, input = {}) {
       if (a.key != null) runtime.idem[a.key] = { pendingId: p.id, actionIndex: i };
     });
   }
+  // Sealed rolls are not ledger entries — undo never reverts or
+  // deletes them — so their idempotency records survive the rebuild:
+  // a retried seal request still returns its original record.
+  for (const r of runtime.sealedRolls || []) {
+    if (r.key != null) runtime.idem[r.key] = { sealedRollId: r.rollId };
+  }
+  // The transparency trace: one permanent note per reverted roll,
+  // appended AFTER the undo lands (it opens from the post-undo state, so
+  // the replay chain stays exact). The note is an ordinary
+  // annotation entry — visible in every ledger read, the GM
+  // connector's included — and annotation-only, so playback skips it.
+  for (const note of rollNotes) appendLedgerNote(runtime, note);
   return { ok: true, revertedEntrySeq: target.seq };
 }
 
-// Folds one entry's actions over its prevState, returning the state that
-// entry produced. The GM/verifier's basic check: for the final entry this
-// must reproduce the table's stored current state exactly, and for any other
-// entry it must reproduce the NEXT entry's prevState.
-export function replayEntry(entry) {
-  const state = structuredClone(entry.prevState);
+// Folds one entry's actions over its before-state, returning the state
+// that entry produced. The GM/verifier's basic check: for the final entry
+// this must reproduce the table's stored current state exactly, and for
+// any other entry it must reproduce the state the NEXT entry opened from
+// (stateAtEntry of the next index). The base defaults to the entry's own
+// stored prevState — present on checkpoint entries and on entries the
+// server served (redactEntry attaches the reconstruction) — and a caller
+// holding a bare stored entry passes stateAtEntry(runtime, entry.seq)
+// explicitly.
+export function replayEntry(entry, baseState) {
+  const state = structuredClone(baseState !== undefined ? baseState : entry.prevState);
   for (const action of entry.actions) {
     const res = applyEvent(state, structuredClone(action));
     if (!res.ok) {
@@ -1140,11 +2153,28 @@ export function foldLog(setup, tableId, entries) {
     pending: [],
     nextPendingSeq: 1,
     pendingVersion: 0,
+    sealedRolls: [],
+    nextSealedRollSeq: 1,
     idem: {},
     nextActionSeq: 0,
   };
   for (const entry of entries) {
     for (const action of entry.actions) {
+      if (action.type === 'dice_rolled') {
+        // A roll was a standalone entry with server-generated results;
+        // appendAction refuses the type (by design — clients must
+        // never post one), so the fold records it through the roll
+        // helper with its RECORDED results — no new randomness.
+        const rr = appendRoll(runtime, {
+          actor: action.actor,
+          zone: action.payload.zone,
+          rolls: action.payload.rolls,
+          key: action.key,
+          at: action.at,
+        });
+        if (!rr.ok) throw new Error(`fold failed at action ${action.seq}: ${rr.error}`);
+        continue;
+      }
       const r = appendAction(runtime, {
         type: action.type,
         actor: action.actor,
@@ -1175,6 +2205,23 @@ export function visiblePending(runtime, asUser = null) {
   return (runtime.pending || []).filter(
     (p) => p.actor === asUser || (cfg.gm && asUser === cfg.gmUsername)
   );
+}
+
+// The sealed rolls a given reader may see (see sealRoll): the roller
+// sees their OWN records; the table's GM sees them ALL (counting
+// rolls toward a game's limit and ruling consistently depends on it);
+// everyone else — the other players, anonymous readers — sees
+// NOTHING, and the summary omits the field entirely for them, so not
+// even a count leaks. Open tables have no sealed rolls and never
+// carry the field. The records are the server's own objects; reads
+// clone nothing because no read path mutates them (consumption is
+// submitTurnBatch's write, not a read's).
+export function visibleSealedRolls(runtime, asUser = null) {
+  const cfg = runtime.config || {};
+  if (!cfg.gm || !asUser) return undefined;
+  const all = runtime.sealedRolls || [];
+  if (asUser === cfg.gmUsername) return all;
+  return all.filter((r) => r.actor === asUser);
 }
 
 // How many submitted turns are waiting on the GM's ruling right now —
@@ -1342,6 +2389,31 @@ export function redactAction(runtime, action, asUser, state = runtime.state) {
   const areas = privateAreas(runtime.state);
   if (!areas.size) return action;
   const payload = action.payload || {};
+  if (action.type === 'dice_rolled') {
+    // A roll names its zone and every result — for dice sitting in a
+    // private area the reader may not see, the results are exactly the
+    // hidden information, so the whole outcome is scrubbed (the fact
+    // that a roll happened, and in which area, is all that survives).
+    // A dump roll is scrubbed the same way when the dice LAND in a
+    // private area the reader may not see: the faces showing there
+    // are hidden information too.
+    const zoneSeat = payload.zone ? areas.get(payload.zone) : null;
+    const destSeat = payload.rollsInto ? areas.get(payload.rollsInto) : null;
+    if (
+      (zoneSeat != null && !canSeeIn(runtime, asUser, zoneSeat, state)) ||
+      (destSeat != null && !canSeeIn(runtime, asUser, destSeat, state))
+    ) {
+      return {
+        ...action,
+        payload: {
+          zone: payload.zone,
+          ...(payload.rollsInto ? { rollsInto: payload.rollsInto } : {}),
+        },
+        text: `${action.actor} rolled dice in a private area`,
+      };
+    }
+    return action;
+  }
   const destSeat = payload.to ? areas.get(payload.to.component) : null;
   const destHidden = destSeat != null && !canSeeIn(runtime, asUser, destSeat, state);
   const piece = payload.pieceId ? (state.pieces || {})[payload.pieceId] : null;
@@ -1358,18 +2430,30 @@ export function redactAction(runtime, action, asUser, state = runtime.state) {
 }
 
 // One ledger or pending entry, redacted for a reader: its prevState
-// snapshot's pieces stubbed, its actions scrubbed. Returns the input
-// unchanged when nothing needs hiding; never mutates the stored entry.
+// snapshot's pieces stubbed, its actions scrubbed. A ledger entry that
+// stores no snapshot (a non-checkpoint entry) is first served with its
+// reconstructed before-state attached. Returns the input unchanged when
+// nothing needs hiding or attaching; never mutates the stored entry.
 export function redactEntry(runtime, entry, asUser) {
-  if (!entry || !entry.prevState) return entry;
-  const pieces = redactPieces(runtime, entry.prevState.pieces, asUser, entry.prevState);
-  const components = redactComponentStacks(entry.prevState.components, runtime, asUser);
-  const actions = (entry.actions || []).map((a) => redactAction(runtime, a, asUser, entry.prevState));
-  if (pieces === entry.prevState.pieces && components === entry.prevState.components &&
-    actions.every((a, i) => a === entry.actions[i])) {
-    return entry;
+  if (!entry) return entry;
+  let served = entry;
+  if (!entry.prevState && Number.isInteger(entry.seq)) {
+    // Checkpointing: a non-checkpoint entry stores no snapshot of its
+    // own — attach the reconstruction (stateAtEntry) so the served shape
+    // is the one readers have always had: every served entry carries its
+    // before-state (playback frames, the GM connector, API clients).
+    // The stored entry is never mutated; the copy is what gets served.
+    served = { ...entry, prevState: stateAtEntry(runtime, entry.seq) };
   }
-  return { ...entry, prevState: { ...entry.prevState, pieces, components }, actions };
+  if (!served.prevState) return entry;
+  const pieces = redactPieces(runtime, served.prevState.pieces, asUser, served.prevState);
+  const components = redactComponentStacks(served.prevState.components, runtime, asUser);
+  const actions = (served.actions || []).map((a) => redactAction(runtime, a, asUser, served.prevState));
+  if (pieces === served.prevState.pieces && components === served.prevState.components &&
+    actions.every((a, i) => a === served.actions[i])) {
+    return served;
+  }
+  return { ...served, prevState: { ...served.prevState, pieces, components }, actions };
 }
 
 export function redactEntries(runtime, entries, asUser) {
@@ -1403,6 +2487,7 @@ export function summarize(runtime, asUser = null) {
       if (lastActivityAt == null || a.at > lastActivityAt) lastActivityAt = a.at;
     }
   }
+  const sealed = visibleSealedRolls(runtime, asUser);
   return {
     tableId: state.tableId,
     setupId: state.setupId,
@@ -1419,6 +2504,9 @@ export function summarize(runtime, asUser = null) {
     lastActivityAt,
     pending: redactPending(runtime, visiblePending(runtime, asUser), asUser),
     pendingCount: pendingTurnCount(runtime),
+    // Present ONLY for a reader entitled to see them (the roller, the
+    // GM) — see visibleSealedRolls. Absent otherwise, by design.
+    ...(sealed !== undefined ? { sealedRolls: sealed } : {}),
     ledger: {
       entryCount: runtime.entries.length,
       actionCount: runtime.nextActionSeq,

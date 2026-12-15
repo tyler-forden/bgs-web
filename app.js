@@ -41,14 +41,18 @@ import {
 } from './polling.js';
 import {
   planPlayback,
+  planSummary,
   createPlayback,
   overlaySummaryPieces,
+  isVisualAction,
+  stepDurationMs,
 } from './playback.js';
 import {
   ghostLegend,
   supplyRowEl,
   gridComponentEl,
   zoneComponentEl,
+  scorecardEl,
   boardComponentEl,
   placedOnBoard,
   BOARD_UNIT,
@@ -59,8 +63,11 @@ import {
   gmInfoText,
   pendingEntryEl,
   ledgerEntryEl,
+  isDieData,
+  dieFaceLabel,
 } from './render.js';
 import { fitTransform, zoomAt, panBy, transformCss } from './boardview.js';
+import { createAccordion, applyAccordion } from './accordion.js';
 
 const $ = (sel) => document.querySelector(sel);
 
@@ -103,6 +110,24 @@ let playedEntrySeqs = new Set();
 // survive that. The live elements are re-registered on each render.
 const boardViews = new Map(); // boardId -> { t: {tx,ty,scale}, fitted }
 const liveBoards = new Map(); // boardId -> { vp, surface }
+// The Game master section is an accordion, SHRUNK by default (Tyler,
+// 15 Dec 2026): the open/closed choice lives in this one state object
+// (web/accordion.js), render() re-applies it on every pass so polling
+// never resets it, and a stored 'open' in this browser is the only way
+// it ever starts expanded.
+const gmAccordion = createAccordion(localStorage);
+
+function applyGmAccordion() {
+  applyAccordion(gmAccordion, {
+    button: $('#gm-toggle'),
+    body: $('#gm-body'),
+  });
+}
+
+$('#gm-toggle').addEventListener('click', () => {
+  gmAccordion.toggle();
+  applyGmAccordion();
+});
 
 $('#username').value = username;
 
@@ -312,13 +337,25 @@ async function poll(opts = {}) {
     // A no-op poll costs nothing: no state fetch, no ledger fetch, and —
     // the board DOM is rebuilt wholesale by render() — no re-render.
     if (!changed) return;
-    lastSeq = latest;
-    lastPendingVersion = pendingVersion;
     // The ledger downloads incrementally: only the entries that changed
     // since our action watermark (plus the always-current final entry),
     // merged over the ones we already hold. Undo (and a forced resync)
     // is the exception: the full ledger replaces what we hold.
     await fetchStateAndLedger(prevSeq, regressed || !!opts.force);
+    // The watermarks commit ONLY once the state and ledger are safely
+    // in. Committing them first (the old order) made any failed fetch —
+    // a 500 from the server, a connection dropped while the tab was
+    // backgrounded — permanently invisible: the next poll asked for
+    // events since the NEW watermark, found none, and early-returned
+    // forever, and the incremental ledger (keyed to the same watermark)
+    // could never re-deliver the skipped entries. The viewer sat on a
+    // stale board until a manual refresh (live incident, 15 Dec 2026:
+    // the final turn of a Splendor game never reached one player's
+    // screen while the table's writes were 500ing). With the commit
+    // after the fetch, a failed poll simply retries the same changes
+    // on the next cycle.
+    lastSeq = latest;
+    lastPendingVersion = pendingVersion;
     if (opts.force) unacked = [];
     // Turn playback bookkeeping (web/playback.js): the first load
     // establishes the baseline — everything already on the table is
@@ -406,7 +443,18 @@ function playbackFold(foldSummary, action) {
 
 function maybeStartPlayback() {
   if (playback || !summary || playbackBaseline === null) return;
-  const plans = planPlayback(entries, playbackView());
+  // A ledger entry's prevState is an ENGINE STATE (components/seats
+  // as id-keyed maps); the runner folds and renders SUMMARIES
+  // (arrays). Convert each plan's snapshot at this boundary —
+  // planSummary in web/playback.js — or the first render of the
+  // "before" frame throws on the maps and playback dies silently
+  // (the poll loop swallows the throw; the plans were already
+  // marked played). This conversion is the wired half the pure
+  // planner cannot do for itself.
+  const plans = planPlayback(entries, playbackView()).map((p) => ({
+    ...p,
+    prevState: planSummary(p.prevState, summary),
+  }));
   if (plans.length === 0) return;
   for (const p of plans) playedEntrySeqs.add(p.entrySeq);
   // Never disturb a local draft: the poll's render already snapped the
@@ -438,6 +486,76 @@ function finishPlayback() {
   clearTimeout(playback.timer);
   playback = null;
   render(); // settle on the adopted summary — the server's true state
+}
+
+// ---------------------------------------------------------------------------
+// Replay last turn — a viewer-side re-run of the last completed turn
+// cycle through the same playback machinery (Tyler, 15 Dec 2026).
+//
+// The replay unit is the last completed PLAYER turn entry plus the
+// GM's entries that followed it in the same turn cycle — slot
+// refills, counter changes, the marker pass — stopping where the next
+// player's turn begins (or at the end of the ledger). A turn is not
+// finished, visually, until the GM's bookkeeping lands, so the replay
+// shows the whole cycle, in order.
+//
+// Replay is purely local: nothing is posted, the server state is
+// untouched, and the live-playback bookkeeping (baseline, played set)
+// is not disturbed. It never runs over a local draft (the button is
+// disabled then, and this refuses too). Pressing the button while a
+// replay — or a live playback — is running restarts the unit from the
+// top; acting on the table mid-replay cancels it through the ordinary
+// act() path, exactly like a live playback.
+function lastTurnRange() {
+  if (!summary) return null;
+  const gmName = summary.gmUsername || null;
+  const isGmEntry = (e) => !!gmName && e.actor === gmName;
+  let start = -1;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i];
+    if (!e || e.open || e.admin || isGmEntry(e)) continue;
+    if (!e.actor || e.actor === 'setup') continue; // the deal is not a turn
+    if ((e.actions || []).some(isVisualAction)) {
+      start = i;
+      break;
+    }
+  }
+  if (start < 0) return null;
+  let end = start + 1;
+  while (end < entries.length && isGmEntry(entries[end])) end++;
+  return entries.slice(start, end);
+}
+
+function replayLastTurn() {
+  if (!summary) return;
+  if (draft && draft.actions.length > 0) return; // never over a draft
+  const range = lastTurnRange();
+  if (!range || range.length === 0) return;
+  // One pace for the whole unit, so a long cycle stays watchable.
+  const totalVisual = range.reduce(
+    (n, e) => n + (e.actions || []).filter(isVisualAction).length,
+    0
+  );
+  const stepMs = stepDurationMs(totalVisual);
+  const plans = range.map((e) => ({
+    entrySeq: e.seq,
+    actor: e.actor,
+    // Same boundary conversion as the live path: prevState is an
+    // engine state, the runner folds summaries.
+    prevState: planSummary(e.prevState, summary),
+    actions: e.actions || [],
+    visualCount: (e.actions || []).filter(isVisualAction).length,
+    stepMs,
+  }));
+  cancelPlayback(false); // restart cleanly if anything was playing
+  const runner = createPlayback(plans, playbackFold);
+  if (!runner.begin()) {
+    render();
+    return;
+  }
+  playback = { runner, timer: null };
+  render(); // the "before" frame: the turn entry's prevState
+  playback.timer = setTimeout(playbackStep, 280);
 }
 
 // Cancel a running playback (the viewer acted, a newer state arrived,
@@ -481,25 +599,27 @@ function elementScale(el) {
   return surface.getBoundingClientRect().width / surface.offsetWidth || 1;
 }
 
+// FLIP one piece from its captured "before" rect to where the new
+// render put it: start it visually where it was, then let it travel.
+function flipPiece(el, from, durationMs) {
+  if (!el || !from) return;
+  const now = el.getBoundingClientRect();
+  const scale = elementScale(el);
+  const dx = (from.rect.left - now.left) / scale;
+  const dy = (from.rect.top - now.top) / scale;
+  if (dx || dy) {
+    el.style.transition = 'none';
+    el.style.transform = `translate(${dx}px, ${dy}px)`;
+    requestAnimationFrame(() => {
+      el.style.transition = `transform ${durationMs}ms ease`;
+      el.style.transform = '';
+    });
+  }
+}
+
 function animatePlaybackStep(step, before) {
   if (step.type === 'piece_moved' && step.pieceId) {
-    const el = findPieceEl(step.pieceId);
-    const from = before.get(step.pieceId);
-    if (el && from) {
-      const now = el.getBoundingClientRect();
-      const scale = elementScale(el);
-      const dx = (from.rect.left - now.left) / scale;
-      const dy = (from.rect.top - now.top) / scale;
-      if (dx || dy) {
-        // FLIP: start the piece where it was, then let it travel.
-        el.style.transition = 'none';
-        el.style.transform = `translate(${dx}px, ${dy}px)`;
-        requestAnimationFrame(() => {
-          el.style.transition = `transform ${step.durationMs}ms ease`;
-          el.style.transform = '';
-        });
-      }
-    }
+    flipPiece(findPieceEl(step.pieceId), before.get(step.pieceId), step.durationMs);
   } else if (step.type === 'piece_spawned' && step.pieceId) {
     const el = findPieceEl(step.pieceId);
     if (el) {
@@ -523,7 +643,70 @@ function animatePlaybackStep(step, before) {
     }
   } else if (step.type === 'counter_changed' && step.counter && step.counter.id) {
     tickCounterValue(step);
+  } else if (step.type === 'scorecard_cell_set' && step.scorecard && step.scorecard.id) {
+    // The fold already put the new text in the cell in this render;
+    // flash the cell so the eye lands on what changed.
+    const key = `${step.scorecard.id}:${step.scorecard.row}:${step.scorecard.seat}`;
+    for (const el of document.querySelectorAll('[data-cell-key]')) {
+      if (el.dataset.cellKey === key) el.classList.add('pb-cell');
+    }
+  } else if (step.type === 'dice_rolled' && step.pieceIds) {
+    // The fold already set the dice to their final faces in this
+    // render; the tumble class is the motion that says "these were
+    // just rolled". On a dump roll the fold also MOVED the dice (cup
+    // → tray): FLIP each one from its captured rect so the other
+    // viewers see the dice travel to the tray, tumbling as they land.
+    for (const id of step.pieceIds) {
+      const el = findPieceEl(id);
+      if (el) {
+        flipPiece(el, before.get(id), step.durationMs);
+        el.classList.add('die-rolling');
+      }
+    }
   }
+}
+
+// The rolling player's own feedback: a brief tumble of the rolled dice
+// — the elements wobble (the .die-rolling CSS animation) while their
+// shown faces shuffle through the dice's own face lists — resolving
+// when the shuffle ends; the caller's poll then re-renders with the
+// server's recorded faces, which is what the dice settle on.
+function animateDiceTumble(pieceIds) {
+  const targets = [];
+  for (const id of pieceIds || []) {
+    const el = findPieceEl(id);
+    if (!el) continue;
+    const piece = summary && summary.pieces ? summary.pieces[id] : null;
+    targets.push({
+      el,
+      faceEl: el.querySelector('.die-face'),
+      faces: piece && isDieData(piece) ? piece.faces : null,
+    });
+  }
+  if (!targets.length) return Promise.resolve();
+  for (const t of targets) t.el.classList.add('die-rolling');
+  return new Promise((resolve) => {
+    let ticks = 0;
+    const iv = setInterval(() => {
+      ticks++;
+      for (const t of targets) {
+        if (t.faceEl && t.faces) {
+          t.faceEl.textContent = dieFaceLabel(t.faces[Math.floor(Math.random() * t.faces.length)]);
+        }
+      }
+      if (ticks >= 5) {
+        clearInterval(iv);
+        // Restore the TRUE faces: the tumble's last random frame is
+        // not the roll, and nothing else is guaranteed to re-render
+        // after it (a sealed roll changes no server state, so the
+        // act() poll that follows finds nothing new and skips its
+        // render — the random faces used to sit on screen as if they
+        // were the result).
+        render();
+        resolve();
+      }
+    }, 90);
+  });
 }
 
 // Tick a counter row's displayed value from the step's old value to
@@ -660,13 +843,18 @@ function settleOptimistic() {
 // ---------------------------------------------------------------------------
 // Local draft turns — a non-GM player on a GM table
 // ---------------------------------------------------------------------------
-// Nothing is sent while drafting: movements fold into a private draft
-// over the public state (web/optimistic.js), the draft's pieces render
-// as ordinary solid pieces — locally, the player HAS made those moves —
-// and the draft persists in localStorage so a reload on this device
-// doesn't lose an in-progress turn. The GM sees nothing of a draft in
-// progress; at Submit turn the whole draft goes as ONE batch
-// (POST /submit-turn) and only then becomes a pending entry.
+// No MOVEMENT is sent while drafting: movements fold into a private
+// draft over the public state (web/optimistic.js), the draft's pieces
+// render as ordinary solid pieces — locally, the player HAS made
+// those moves — and the draft persists in localStorage so a reload on
+// this device doesn't lose an in-progress turn. The one exception is
+// a ROLL: its faces must be server-generated at the moment of the
+// roll, so the roll request goes to the server mid-draft — but it
+// SEALS there (the GM alone can see the record) and enters the draft
+// by reference only, so the turn is still invisible to the other
+// players. The GM sees nothing else of a draft in progress; at
+// Submit turn the whole draft goes as ONE batch (POST /submit-turn)
+// and only then becomes a pending entry.
 
 function draftMode() {
   return !!(summary && summary.gmMode && username && username !== summary.gmUsername);
@@ -753,8 +941,64 @@ function draftAction(type, payload) {
   render();
 }
 
+// A sealed roll, mid-draft (a player on a GM table): the turn is
+// private until submitted — dice included — so the roll does NOT
+// land on the public table. The client names the dice in the zone
+// PER THE DRAFT (the public state may still show them in the tray),
+// the server generates the faces and keeps the sealed record, and
+// the returned faces fold into the draft as a dice_rolled action
+// whose WIRE payload is only the reference ({ rollRef }) — at
+// submission the server expands it from the record, in sequence.
+// The roller's own screen shows the result at once (the dice dump
+// into the tray in the draft, tumbling); the other players see
+// nothing until the turn is submitted and approved, when playback
+// shows them the whole turn. Undoing the roll step in the draft
+// removes the reference; the sealed record itself stays on the
+// server, unspent, exactly as the engine keeps it.
+async function sealedDraftRoll(comp) {
+  const gate = draftGateError('dice_rolled');
+  if (gate) throw new Error(gate);
+  if (!draft) draft = createDraft(summaryToState(summary));
+  const state = draftState(draft);
+  const dice = Object.values(state.pieces).filter(
+    (p) => p.location && p.location.component === comp.id && isDieData(p)
+  );
+  if (dice.length === 0) {
+    throw new Error(`no dice in ${comp.label} to roll`);
+  }
+  const res = await api('POST', `/api/tables/${tableId}/roll`, {
+    actor: username,
+    zone: comp.id,
+    pieceIds: dice.map((d) => d.id),
+    idempotencyKey: idemKey(),
+  });
+  if (!res.sealed || !res.rollId) {
+    throw new Error('the server did not seal that roll — the turn cannot use an unrecorded result');
+  }
+  const payload = {
+    zone: comp.id,
+    rolls: (res.rolls || []).map((r) => ({ pieceId: r.pieceId, face: r.face })),
+    rollRef: res.rollId,
+  };
+  if (res.rollsInto) payload.rollsInto = res.rollsInto;
+  const applied = draftApply(draft, {
+    type: 'dice_rolled',
+    actor: username,
+    payload,
+    wirePayload: { rollRef: res.rollId },
+    key: idemKey(),
+    at: Date.now(),
+  });
+  if (!applied.ok) throw new Error(applied.error);
+  draftViewCache = null;
+  saveDraft();
+  render();
+  await animateDiceTumble((res.rolls || []).map((r) => r.pieceId));
+}
+
 // The one routing decision every movement gesture goes through: draft
-// locally on a GM table (as a non-GM player), optimistic elsewhere.
+// locally on a GM table (as a non-GM player) — dice exactly like
+// every other piece — optimistic elsewhere.
 function routeAction(type, payload) {
   cancelPlayback(); // my own gesture cancels any running playback — snap first
   if (draftMode()) return draftAction(type, payload);
@@ -860,6 +1104,10 @@ document.addEventListener('keydown', (e) => {
 // ---------------------------------------------------------------------------
 // Actions — generic movements only
 // ---------------------------------------------------------------------------
+
+// Replay is view-only, so it is wired directly rather than through
+// act() (which would cancel the very playback the button starts).
+$('#replay-turn').addEventListener('click', () => replayLastTurn());
 
 $('#end-turn').addEventListener('click', () =>
   act(async () => {
@@ -1168,8 +1416,47 @@ function piecesAt(componentId, cell) {
 // element builders themselves live in web/render.js, shared with the
 // component gallery.
 
+// A scorecard cell being edited right now: render() rebuilds the
+// components wholesale, so a poll landing mid-edit would destroy the
+// input and the uncommitted text with it. Capture the edit (which
+// cell, the text as typed, the caret) before the rebuild and restore
+// it after — the commit still happens on blur/Enter as usual.
+function captureCellEdit() {
+  const el = document.activeElement;
+  if (!el || !el.classList || !el.classList.contains('scorecard-cell')) return null;
+  return {
+    scorecardId: el.dataset.scorecardId,
+    row: el.dataset.row,
+    seat: el.dataset.seat,
+    value: el.value,
+    start: el.selectionStart,
+    end: el.selectionEnd,
+  };
+}
+
+function restoreCellEdit(saved) {
+  if (!saved) return;
+  for (const el of document.querySelectorAll('.scorecard-cell')) {
+    if (
+      el.dataset.scorecardId === saved.scorecardId &&
+      el.dataset.row === saved.row &&
+      el.dataset.seat === saved.seat
+    ) {
+      el.value = saved.value;
+      el.focus();
+      try {
+        el.setSelectionRange(saved.start, saved.end);
+      } catch {
+        /* the caret is a nicety; focus + text are the substance */
+      }
+      return;
+    }
+  }
+}
+
 function render() {
   if (!summary) return;
+  const cellEdit = captureCellEdit();
   // The board renders from the EFFECTIVE summary: the public state, or
   // — while I am drafting a turn on a GM table — my local draft folded
   // over it, its pieces solid and ordinary. Ghosts are computed against
@@ -1202,7 +1489,27 @@ function render() {
   // The view also carries the seats: builders substitute a claiming
   // player's name into their seat-owned components' labels at display
   // time (web/render.js's componentDisplayLabel).
-  const view = { piecesAt, ghostsAt, removedAt, seats: vs.seats };
+  // A public piece a pending turn takes away from its public location
+  // (removed outright, or moved elsewhere) is drawn by its crossed
+  // origin marker INSTEAD of the solid piece: the view's piecesAt
+  // hides the solid copy wherever a marker sits, so the piece renders
+  // exactly once at its origin — ghosted, with the cross on it —
+  // rather than solid with an extra ghost added beside it.
+  const viewPiecesAt = (componentId, cell) => {
+    const marked = new Set(
+      ghostView.removed
+        .filter(
+          (g) =>
+            g.piece.location &&
+            g.piece.location.component === componentId &&
+            (cell == null || g.piece.location.cell === cell)
+        )
+        .map((g) => g.piece.id)
+    );
+    const all = piecesAt(componentId, cell);
+    return marked.size === 0 ? all : all.filter((p) => !marked.has(p.id));
+  };
+  const view = { piecesAt: viewPiecesAt, ghostsAt, removedAt, seats: vs.seats };
   const env = {
     isPicked,
     anyPicked: () => pickedUp !== null,
@@ -1249,6 +1556,38 @@ function render() {
     claimSeat: (seat) => act(() => sendAction('seat_claimed', { seat: seat.id, username })),
     counterDelta: (counter, delta) =>
       act(() => routeAction('counter_changed', { counterId: counter.id, delta })),
+    // A scorecard cell edit is an ordinary movement: routed like any
+    // other — optimistic on open tables (and for the GM), into the
+    // local draft for a player on a GM table, so filling in your score
+    // is part of the turn you submit for approval.
+    scorecardCellSet: (comp, row, seat, text) =>
+      act(() => routeAction('scorecard_cell_set', { scorecardId: comp.id, row, seat, text })),
+    rollDice: (comp) => {
+      // Rolling is always the server's — the client can never choose
+      // a face — but WHERE the result lands depends on the table. On
+      // an open table (and for the GM) the roll is public at once: a
+      // standalone ledger entry, the tumble on the current elements,
+      // act()'s poll settling the render on the recorded faces. For a
+      // player drafting on a GM table the turn is private until
+      // submitted, so the roll SEALS (sealedDraftRoll above): the
+      // server records the faces, the draft folds them in by
+      // reference, and the other players learn the result only when
+      // the approved turn plays back for them.
+      act(async () => {
+        if (!username) throw new Error('pick a username first');
+        if (draftMode()) {
+          await sealedDraftRoll(comp);
+          return;
+        }
+        await settleOptimistic();
+        const res = await api('POST', `/api/tables/${tableId}/roll`, {
+          actor: username,
+          zone: comp.id,
+          idempotencyKey: idemKey(),
+        });
+        await animateDiceTumble((res.rolls || []).map((r) => r.pieceId));
+      });
+    },
     approve: (p) => act(() => approvePending(p.id)),
     reject: (p) => act(() => rejectPending(p.id)),
     // Board viewports: render.js draws the surface and controls from this
@@ -1294,6 +1633,8 @@ function render() {
       compEl.appendChild(gridComponentEl(comp, view, env));
     } else if (comp.kind === 'zone') {
       compEl.appendChild(zoneComponentEl(comp, view, env));
+    } else if (comp.kind === 'scorecard') {
+      compEl.appendChild(scorecardEl(comp, view, env));
     }
   }
   // Mount pass: now the viewports are in the document and measurable —
@@ -1303,6 +1644,7 @@ function render() {
     const surface = vp.querySelector('.board-surface');
     if (board && surface) wireBoardViewport(vp, surface, board);
   }
+  restoreCellEdit(cellEdit);
 
   // --- Status ---------------------------------------------------------------
   $('#status').textContent = statusText(vs, username);
@@ -1327,6 +1669,9 @@ function render() {
   $('#draft-undo').disabled = !hasDraft;
   $('#draft-redo').disabled = !(draft && draft.redoStack.length > 0);
   $('#discard-draft').disabled = !hasDraft;
+  // Replay last turn: available to any viewer whenever a completed
+  // turn cycle exists — but never over a local draft.
+  $('#replay-turn').disabled = hasDraft || !lastTurnRange();
 
   // Passing the turn by hand is the GM's job on a GM table.
   $('#pass-turn').hidden = summary.gmMode && username !== summary.gmUsername;
@@ -1359,6 +1704,10 @@ function render() {
   const gmBlock = $('#gm-block');
   gmBlock.hidden = !summary.gmMode;
   if (summary.gmMode) {
+    // Accordion: re-apply the viewer's open/closed choice (the render
+    // rebuilds the body's contents below; the wrapper state is the
+    // accordion state object's, so it survives every re-render).
+    applyGmAccordion();
     const iAmGm = username === summary.gmUsername;
     $('#gm-info').textContent = gmInfoText(summary, username);
     $('#gm-brief-view').textContent = summary.brief || '';
@@ -1403,15 +1752,12 @@ function render() {
 }
 
 // ---------------------------------------------------------------------------
-// Hamburger menu — New game, the gallery, and tables in progress
+// Hamburger menu — New game, the gallery, and the Games list
 // ---------------------------------------------------------------------------
-// The tables list is fetched when the menu OPENS (never polled): every
-// table the server knows, most recent activity first. There is no
-// reliable "finished" flag in the data, so nothing is hidden as
-// finished — each row says what identifies the table: the setup, who
-// is seated, whose turn it is on a GM table, and anything waiting on
-// the GM. Rows link with the viewer's name carried, per the link
-// convention.
+// Just links now. The list of games used to be fetched and rendered
+// inline here; it outgrew the menu, so it lives on its own page
+// (/games.html — every table, most recently active first, in its
+// management form with the delete controls) and the menu links to it.
 
 const menuEl = $('#menu');
 const menuBtn = $('#menu-btn');
@@ -1420,58 +1766,9 @@ function closeMenu() {
   menuEl.hidden = true;
 }
 
-async function openMenu() {
-  menuEl.hidden = false;
-  const list = $('#menu-tables');
-  list.innerHTML = '<p class="hint">Loading…</p>';
-  try {
-    const as = username ? `?as=${encodeURIComponent(username)}` : '';
-    const { tables } = await api('GET', `/api/tables${as}`);
-    const sorted = [...(tables || [])].sort(
-      (a, b) => (b.lastActivityAt || 0) - (a.lastActivityAt || 0)
-    );
-    list.innerHTML = '';
-    if (sorted.length === 0) {
-      list.innerHTML = '<p class="hint">No tables yet.</p>';
-      return;
-    }
-    for (const t of sorted) {
-      const a = document.createElement('a');
-      a.className = 'menu-table';
-      const params = new URLSearchParams({ table: t.tableId });
-      if (username) params.set('user', username);
-      a.href = `/?${params}`;
-      const title = document.createElement('span');
-      title.className = 'menu-table-title';
-      title.textContent = t.setupName || t.tableId;
-      const detail = document.createElement('span');
-      detail.className = 'menu-table-detail';
-      const bits = [];
-      bits.push(t.players && t.players.length ? t.players.join(' + ') : 'no players seated yet');
-      if (t.gmMode) {
-        bits.push(`GM: ${t.gmUsername}`);
-        if (t.currentTurn) bits.push(`turn: ${t.currentTurn}`);
-        if (t.pendingCount) bits.push(`${t.pendingCount} waiting on the GM`);
-      } else if (t.openEntry) {
-        bits.push(`open turn: ${t.openEntry.actor}`);
-      }
-      detail.textContent = bits.join(' · ');
-      a.append(title, detail);
-      list.appendChild(a);
-    }
-  } catch (err) {
-    list.innerHTML = '';
-    const p = document.createElement('p');
-    p.className = 'hint';
-    p.textContent = `Could not load tables: ${err.message}`;
-    list.appendChild(p);
-  }
-}
-
 menuBtn.addEventListener('click', (e) => {
   e.stopPropagation();
-  if (menuEl.hidden) openMenu().catch(() => {});
-  else closeMenu();
+  menuEl.hidden = !menuEl.hidden;
 });
 document.addEventListener('click', (e) => {
   if (!menuEl.hidden && !menuEl.contains(e.target)) closeMenu();

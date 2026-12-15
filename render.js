@@ -28,6 +28,12 @@ const DEFAULT_ENV = {
   supplyDrop: () => null, // (supply) -> onDrop(drag, event) | null
   claimSeat: NOOP, //       (seat)
   counterDelta: NOOP, //    (counter, delta)
+  scorecardCellSet: NOOP, // (scorecard, rowId, seatId, text) — a cell's
+  //                             text was committed (blur/Enter in the
+  //                             input); app.js routes it as a movement
+  rollDice: NOOP, //        (zoneComponent) — the Roll control a zone
+  //                             shows while it holds dice; app.js wires
+  //                             it to the server's roll operation
   approve: NOOP, //         (pendingEntry)
   reject: NOOP, //          (pendingEntry)
   boardTransform: () => null, // (boardId) -> { tx, ty, scale } | null
@@ -74,6 +80,32 @@ export function isCardData(x) {
 // deal from the classic deck (see setups/deck.mjs).
 export function isPlayingCardData(x) {
   return !!x && typeof x.rank === 'string' && typeof x.suitGlyph === 'string';
+}
+
+// Die data: a prototype/piece declaring a LIST of faces (`faces: [...]`)
+// is a die; the piece's `face` field is the index of the face currently
+// up. A d6 declares [1, 2, 3, 4, 5, 6]; a custom die declares labels or
+// face objects ({ label, value?, image? }) — the renderer draws whatever
+// the current face declares, generically, with no notion of "sides"
+// (these two helpers mirror shared/engine.js's isDiePiece /
+// dieFaceLabel — the same parallel-copy arrangement as seatOfComponent).
+export function isDieData(x) {
+  return !!x && Array.isArray(x.faces) && x.faces.length > 0;
+}
+
+export function dieFaceLabel(face) {
+  if (face == null) return '';
+  if (typeof face === 'object') return String(face.label ?? face.value ?? '');
+  return String(face);
+}
+
+// The face a die is currently showing (its declared `face` index,
+// clamped to the first face when the data carries none — a supply's
+// prototype template has no current face yet).
+export function dieFaceOf(x) {
+  if (!isDieData(x)) return null;
+  const idx = Number.isInteger(x.face) && x.face >= 0 && x.face < x.faces.length ? x.face : 0;
+  return x.faces[idx];
 }
 
 // The colour a card-shaped piece declares for itself, if any: its bonus
@@ -188,6 +220,29 @@ export function fillPiece(el, x) {
     const frame = document.createElement('div');
     frame.className = 'back-frame';
     el.appendChild(frame);
+    return;
+  }
+  if (isDieData(x)) {
+    // A die shows the face currently up: its label, centred — or the
+    // image the face declares, when it declares one. There is no
+    // pip art and no per-die drawing: the face list is the whole
+    // asset. A bare prototype (a supply's template) has no current
+    // face yet and shows the die's own label instead ("D6").
+    el.classList.add('die');
+    const face = dieFaceOf(x);
+    if (face && typeof face === 'object' && face.image) {
+      const img = document.createElement('img');
+      img.className = 'piece-img';
+      img.src = face.image;
+      img.alt = dieFaceLabel(face);
+      img.draggable = false;
+      el.appendChild(img);
+      return;
+    }
+    const span = document.createElement('span');
+    span.className = 'die-face';
+    span.textContent = Number.isInteger(x.face) ? dieFaceLabel(face) : (x.label || dieFaceLabel(face));
+    el.appendChild(span);
     return;
   }
   if (isPlayingCardData(x)) {
@@ -614,9 +669,46 @@ export function sortedPieces(pieces, spec) {
     .map(({ piece }) => piece);
 }
 
+// The Roll control: any zone that currently holds at least one die
+// offers to roll them all (the dice-cup pattern — a cup is an ordinary
+// zone; setups declare the zone, this control is what rolling means) —
+// UNLESS the zone declares `roll: false`: it offers no roll at all,
+// however many dice it holds (a held-dice zone: the keepers sit there
+// and must never be re-rollable in place). The servers refuse such a
+// roll too; this is the control's half of the same declaration.
+// The control itself only reports the zone through env.rollDice; the
+// roll is the server's (app.js posts it, the engine generates the
+// results), so the button can never influence a face. Ghost pieces do
+// not count — only real dice standing in the zone are rolled.
+//
+// The button lives in the zone's HEADER (the title row), in the
+// layout flow — never as a floating overlay over the zone. It used to
+// be pinned, position:absolute, to the wrap's top-right corner, right
+// where a player's taps land when they handle the dice; on Tyler's
+// table (15 Dec 2026) two of his three rolls in a turn were accidental
+// presses of it while he was trying to MOVE dice. In the header flow
+// the button occupies its own space above the play area, so a tap
+// aimed at a piece can never land on it.
+function addRollControl(header, comp, pieces, e) {
+  if (comp.roll === false) return; // the zone declares it offers no roll
+  const dice = pieces.filter(isDieData);
+  if (!dice.length) return;
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'roll-dice-btn';
+  btn.textContent = `Roll ${dice.length} ${dice.length === 1 ? 'die' : 'dice'}`;
+  btn.title = 'Roll every die in this zone — the server generates the results';
+  btn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    e.rollDice(comp);
+  });
+  header.appendChild(btn);
+}
+
 export function zoneComponentEl(comp, view, env, opts) {
   const e = envWith(env);
   const wrap = document.createElement('div');
+  wrap.className = 'zone-wrap';
   const title = document.createElement('div');
   title.className = 'component-title';
   wrap.appendChild(title);
@@ -658,6 +750,7 @@ export function zoneComponentEl(comp, view, env, opts) {
       registerDropTarget(zone, onDrop);
     }
     wrap.appendChild(zone);
+    addRollControl(title, comp, pieces, e);
     return wrap;
   }
   // Pieces carrying their own in-zone position keep it exactly — dealt
@@ -706,6 +799,7 @@ export function zoneComponentEl(comp, view, env, opts) {
     registerDropTarget(zone, onDrop);
   }
   wrap.appendChild(zone);
+  addRollControl(title, comp, pieces, e);
   return wrap;
 }
 
@@ -741,6 +835,7 @@ export function componentEl(comp, view, env, opts) {
   if (comp.kind === 'grid') return gridComponentEl(comp, view, env);
   if (comp.kind === 'zone') return zoneComponentEl(comp, view, env, opts);
   if (comp.kind === 'supply') return supplyRowEl(comp, env);
+  if (comp.kind === 'scorecard') return scorecardEl(comp, view, env);
   return null;
 }
 
@@ -882,6 +977,137 @@ export function counterRowEl(counter, env, seats) {
   plus.addEventListener('click', () => e.counterDelta(counter, 1));
   row.append(label, minus, value, plus);
   return row;
+}
+
+// ---------------------------------------------------------------------------
+// Scorecard — a grid of fillable text cells: rows down the left (the
+// component's declared `rows`), one column per SEAT across the top
+// (headers take the seat-name rule: a claimed seat shows its username,
+// an unclaimed one its "Player N" label). Cells hold free text, edited
+// in place and committed on blur/Enter through env.scorecardCellSet —
+// which the live table routes as a scorecard_cell_set movement, so an
+// edit is a ledger fact like any other movement, never a local-only
+// display tweak. A row may declare a `hint` — a short explanation of
+// what the row scores — rendered quietly under its label; a row
+// without one renders exactly as it always has. A SUM row is not editable: its value is computed here,
+// at display time, from the numeric fillable cells above it in the
+// same column — the state stores no totals, ever.
+// ---------------------------------------------------------------------------
+
+// The number a cell's text names, for summing: the parsed number, or 0
+// for blank / non-numeric text ("—", "used", a note).
+export function scorecardCellNumber(text) {
+  if (typeof text !== 'string') return 0;
+  const t = text.trim();
+  if (!t) return 0;
+  const n = Number(t);
+  return Number.isFinite(n) ? n : 0;
+}
+
+// The value a sum row shows for one seat's column: the numeric fillable
+// cells ABOVE that row in the same column, added up. (Fillable rows
+// below the sum row never count toward it, and other sum rows are not
+// fillable — they contribute nothing.)
+export function scorecardSum(comp, sumRowId, seatId) {
+  let total = 0;
+  for (const row of (comp && comp.rows) || []) {
+    if (row.id === sumRowId) break;
+    if (row.sum === true) continue;
+    const cell = comp.cells && comp.cells[row.id] ? comp.cells[row.id][seatId] : undefined;
+    total += scorecardCellNumber(cell);
+  }
+  return total;
+}
+
+// A sum's display text: whole numbers plain, fractions trimmed to at
+// most two decimals (scores are integers in practice; the text is free,
+// so a "2.5" cell can exist and the sum should still read cleanly).
+export function scorecardSumText(n) {
+  return Number.isInteger(n) ? String(n) : String(Math.round(n * 100) / 100);
+}
+
+export function scorecardEl(comp, view, env) {
+  const e = envWith(env);
+  const seats = (view && view.seats) || [];
+  const wrap = document.createElement('div');
+  wrap.className = 'scorecard-wrap';
+  const title = document.createElement('div');
+  title.className = 'component-title';
+  title.textContent = componentDisplayLabel(comp, seats);
+  wrap.appendChild(title);
+  const table = document.createElement('table');
+  table.className = 'scorecard';
+  table.dataset.scorecardId = comp.id; // turn playback finds the card by id
+  const thead = document.createElement('thead');
+  const headRow = document.createElement('tr');
+  const corner = document.createElement('th');
+  corner.className = 'scorecard-corner';
+  headRow.appendChild(corner);
+  for (const seat of seats) {
+    const th = document.createElement('th');
+    th.className = 'scorecard-seat';
+    th.textContent = seat.username || seat.label || seat.id;
+    headRow.appendChild(th);
+  }
+  thead.appendChild(headRow);
+  table.appendChild(thead);
+  const tbody = document.createElement('tbody');
+  for (const row of comp.rows || []) {
+    const tr = document.createElement('tr');
+    if (row.sum === true) tr.className = 'scorecard-sum-row';
+    const th = document.createElement('th');
+    th.className = 'scorecard-row-label';
+    if (typeof row.hint === 'string' && row.hint) {
+      const name = document.createElement('span');
+      name.className = 'scorecard-row-name';
+      name.textContent = row.label;
+      th.appendChild(name);
+      const hint = document.createElement('div');
+      hint.className = 'scorecard-row-hint';
+      hint.textContent = row.hint;
+      th.appendChild(hint);
+    } else {
+      th.textContent = row.label;
+    }
+    tr.appendChild(th);
+    for (const seat of seats) {
+      const td = document.createElement('td');
+      td.dataset.cellKey = `${comp.id}:${row.id}:${seat.id}`;
+      if (row.sum === true) {
+        td.className = 'scorecard-sum';
+        td.textContent = scorecardSumText(scorecardSum(comp, row.id, seat.id));
+      } else {
+        const value =
+          comp.cells && comp.cells[row.id] && typeof comp.cells[row.id][seat.id] === 'string'
+            ? comp.cells[row.id][seat.id]
+            : '';
+        const input = document.createElement('input');
+        input.className = 'scorecard-cell';
+        input.type = 'text';
+        input.inputMode = 'numeric';
+        input.autocomplete = 'off';
+        input.value = value;
+        input.dataset.scorecardId = comp.id;
+        input.dataset.row = row.id;
+        input.dataset.seat = seat.id;
+        input.setAttribute('aria-label', `${row.label} — ${seat.username || seat.label || seat.id}`);
+        // Commit on change (blur, or Enter which blurs): only a real
+        // change becomes a movement — tabbing through the card is free.
+        input.addEventListener('change', () => {
+          if (input.value !== value) e.scorecardCellSet(comp, row.id, seat.id, input.value);
+        });
+        input.addEventListener('keydown', (ev) => {
+          if (ev.key === 'Enter' && input.blur) input.blur();
+        });
+        td.appendChild(input);
+      }
+      tr.appendChild(td);
+    }
+    tbody.appendChild(tr);
+  }
+  table.appendChild(tbody);
+  wrap.appendChild(table);
+  return wrap;
 }
 
 // The GM panel's first line: who the GM is, from the viewer's side.
