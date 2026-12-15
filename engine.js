@@ -199,9 +199,50 @@ export function createEmptyState(setup, tableId) {
 
 const fail = (error) => ({ ok: false, error });
 
+// ---------------------------------------------------------------------------
+// Seat-owned components — a component may declare which seat it belongs
+// to, as config data: `seat: '<seatId>'` is the general declaration, and
+// a private player area's `private: '<seatId>'` (see the redaction
+// section below) names its owning seat in exactly the same way, so it
+// implies the same ownership. The declaration is data — the engine
+// never interprets what belonging to a seat MEANS for any game.
+// ---------------------------------------------------------------------------
+export function seatOfComponent(comp) {
+  if (!comp) return null;
+  if (typeof comp.seat === 'string' && comp.seat) return comp.seat;
+  if (typeof comp.private === 'string' && comp.private) return comp.private;
+  return null;
+}
+
+function escapeRegExp(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+// The label a component goes by in generated text: while the seat it
+// belongs to is CLAIMED, the claiming username stands in for the seat —
+// "Player 1 — gem pool" becomes "Janelle — gem pool", and a label that
+// names the seat by id ("P1 Prestige", "P1 Score") becomes "Janelle
+// Prestige" / "Janelle Score". An unclaimed seat (or a component with
+// no seat) keeps the configured label verbatim. Substitution happens
+// where a label is GENERATED (action texts here, at the moment of the
+// action; the stored component label itself never changes), so a seat
+// claimed mid-game renames the areas from that moment on and history
+// keeps the words it was written with.
+export function displayComponentLabel(state, comp) {
+  const label = comp ? comp.label || comp.id : '';
+  const seatId = seatOfComponent(comp);
+  if (!seatId || !state || !state.seats) return label;
+  const seat = state.seats[seatId];
+  if (!seat || !seat.username) return label;
+  if (seat.label && label.includes(seat.label)) {
+    return label.split(seat.label).join(seat.username);
+  }
+  return label.replace(new RegExp(`\\b${escapeRegExp(seatId)}\\b`), seat.username);
+}
+
 function describeLocation(state, loc) {
   const comp = state.components[loc.component];
-  const name = comp ? comp.label || comp.id : loc.component;
+  const name = comp ? displayComponentLabel(state, comp) : loc.component;
   if (comp && comp.kind === 'grid' && Number.isInteger(loc.cell)) {
     return `${name} cell ${loc.cell + 1}`;
   }
@@ -295,7 +336,7 @@ export function applyEvent(state, event) {
     }
     state.components[c.id] = comp;
     state.eventCount++;
-    return { ok: true, text: `added ${c.kind} "${comp.label}"` };
+    return { ok: true, text: `added ${c.kind} "${displayComponentLabel(state, comp)}"` };
   }
 
   // --- piece_spawned ----------------------------------------------------------
@@ -420,8 +461,8 @@ export function applyEvent(state, event) {
       ok: true,
       text:
         typeof payload.value === 'number'
-          ? `${actor} set counter "${comp.label}" to ${next} (was ${was})`
-          : `${actor} changed counter "${comp.label}" by ${payload.delta > 0 ? '+' : ''}${payload.delta} → ${next}`,
+          ? `${actor} set counter "${displayComponentLabel(state, comp)}" to ${next} (was ${was})`
+          : `${actor} changed counter "${displayComponentLabel(state, comp)}" by ${payload.delta > 0 ? '+' : ''}${payload.delta} → ${next}`,
     };
   }
 
@@ -1136,6 +1177,21 @@ export function visiblePending(runtime, asUser = null) {
   );
 }
 
+// How many submitted turns are waiting on the GM's ruling right now —
+// a bare count over ALL pending entries, independent of who is asking.
+// The pending LIST in a summary is filtered per viewer (visiblePending
+// above: a player must never see another player's unapproved turn),
+// but the COUNT is public table bookkeeping — it is what the tables
+// directory reports ("N waiting on the GM"). Deriving the count from
+// the filtered list read 0 for everyone but the GM while a turn
+// genuinely waited (found live 15 Dec 2026: t-e430e4a2's directory row
+// said 0 with a submitted turn awaiting approval). Awaiting means the
+// same thing the submission gates mean: status 'pending' and closed
+// (submitted whole, not still being drafted).
+export function pendingTurnCount(runtime) {
+  return (runtime.pending || []).filter((p) => p.status === 'pending' && !p.open).length;
+}
+
 // The state summary the front end renders from: the stored current state,
 // plus ledger bookkeeping (entry count, which entry is open). `asUser` is
 // the requesting username: on a GM table the summary also carries the table
@@ -1362,6 +1418,7 @@ export function summarize(runtime, asUser = null) {
     brief: cfg.gm ? cfg.brief : null,
     lastActivityAt,
     pending: redactPending(runtime, visiblePending(runtime, asUser), asUser),
+    pendingCount: pendingTurnCount(runtime),
     ledger: {
       entryCount: runtime.entries.length,
       actionCount: runtime.nextActionSeq,

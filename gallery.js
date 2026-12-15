@@ -224,8 +224,10 @@ function ledgerPanel(entry) {
 }
 
 // A view over a fixture piece map, exactly as app.js builds one over the
-// live state: public pieces plus the ghost overlay for one viewer.
-function makeView(pieces, pendingEntries, viewer) {
+// live state: public pieces plus the ghost overlay for one viewer. The
+// optional seats ride along for the builders' seat-name label
+// substitution (a seat-owned component shows its holder's name).
+function makeView(pieces, pendingEntries, viewer, seats) {
   const gv = computeGhosts(pieces, pendingEntries, viewer);
   const at = (list) => (componentId, cell) =>
     list.filter(
@@ -233,6 +235,7 @@ function makeView(pieces, pendingEntries, viewer) {
     );
   return {
     ghostView: gv,
+    seats,
     piecesAt: (componentId, cell) =>
       Object.values(pieces).filter(
         (p) => p.location.component === componentId && (cell == null || p.location.cell === cell)
@@ -715,18 +718,27 @@ function spComponents(bank, decks, nobleDeckLeft) {
     piece: { kind: 'noble-back', label: 'Noble', color: '#4a2d6e', image: '/assets/splendor/backs/noble-back.svg' },
     at: { x: 0, y: 3.5, w: 2, h: 3.25 },
   });
+  // The bought-cards zones carry the config's declared sort order, as in
+  // setups/splendor.json: bonus colour (in the order declared here),
+  // then points, then tier — so a bought row groups its colours however
+  // the cards were bought.
+  const boughtSort = [
+    { key: 'bonus.gem', order: ['emerald', 'sapphire', 'ruby', 'diamond', 'onyx'] },
+    'points', 'tier',
+  ];
   const zones = [
     ['nobles', 'Nobles', { x: 2.25, y: 3.5, w: 6, h: 3.25 }, true],
     ['p2-reserved', 'Player 2 — reserved cards', { x: 8.5, y: 3.5, w: 4.5, h: 3.25 }, true],
     ['p2-gems', 'Player 2 — gem pool', { x: 13.25, y: 3.5, w: 7.5, h: 3.25 }, false],
     ['p1-gems', 'Player 1 — gem pool', { x: 0, y: 17.5, w: 7.5, h: 3.25 }, false],
     ['p1-reserved', 'Player 1 — reserved cards', { x: 7.75, y: 17.5, w: 4.5, h: 3.25 }, true],
-    ['p2-cards', 'Player 2 — bought cards', { x: 0, y: 0, w: 21, h: 3.25 }, true],
-    ['p1-cards', 'Player 1 — bought cards', { x: 0, y: 21, w: 18, h: 3.25 }, true],
+    ['p2-cards', 'Player 2 — bought cards', { x: 0, y: 0, w: 21, h: 3.25 }, true, boughtSort],
+    ['p1-cards', 'Player 1 — bought cards', { x: 0, y: 21, w: 18, h: 3.25 }, true, boughtSort],
   ];
-  for (const [id, label, at, holdsCard] of zones) {
+  for (const [id, label, at, holdsCard, sort] of zones) {
     const zone = { kind: 'zone', id, label, at };
     if (holdsCard) zone.holds = 'card';
+    if (sort) zone.sort = sort;
     comps.push(zone);
   }
   return comps;
@@ -853,7 +865,7 @@ function spStateSection(name, note, { bank, decks, nobleDeckLeft, pieces, presti
   ['sapphire', 'onyx'].forEach((gem, i) => {
     pieces[`lv${i}`] = spToken(`lv${i}`, gem, 'p2-gems');
   });
-  spStateSection('Late game', 'Near the end: Player 1 has crossed 15 (16 prestige — seven bought cards and a noble) so the final round is triggered; Player 2 sits on 13. The bought rows fan their cards to fit, the decks are thin, the bank is low, and one noble remains unclaimed.',
+  spStateSection('Late game', 'Near the end: Player 1 has crossed 15 (16 prestige — seven bought cards and a noble) so the final round is triggered; Player 2 sits on 13. The bought rows fan their cards to fit — and line them up in the zones\' declared sort order, grouped by bonus colour (emerald, sapphire, ruby, diamond, onyx), points ascending within a colour, the noble tile last. The decks are thin, the bank is low, and one noble remains unclaimed.',
     { bank: { emerald: 1, sapphire: 0, ruby: 2, diamond: 1, onyx: 2, gold: 1 },
       decks: { 1: 30, 2: 18, 3: 9 }, nobleDeckLeft: 7, pieces, prestige: [16, 13] });
 }
@@ -871,13 +883,21 @@ const NN_SUITS = {
   '♠': ['spades', '#23232a'], '♥': ['hearts', '#c0272d'],
   '♦': ['diamonds', '#c0272d'], '♣': ['clubs', '#23232a'],
 };
+// The deck's declared canonical orders (setups/deck.mjs): suits by the
+// Ninety-nine suit code, highest first; ranks at face value, ace high.
+const NN_SUIT_ORDER = { clubs: 0, hearts: 1, spades: 2, diamonds: 3 };
+const NN_RANK_ORDER = {
+  '6': 6, '7': 7, '8': 8, '9': 9, '10': 10, J: 11, Q: 12, K: 13, A: 14,
+};
 const nnBoardComp = { kind: 'board', id: 'table-board', label: 'Ninety-nine table', width: 17.5, height: 15.5 };
 function nnCard(id, label, component) {
   const glyph = label.slice(-1);
   const [suit, color] = NN_SUITS[glyph];
+  const rank = label.slice(0, -1);
   return {
-    id, kind: 'playing-card', label, rank: label.slice(0, -1), suit, suitGlyph: glyph,
-    color, fromSupply: 'deck', location: { component },
+    id, kind: 'playing-card', label, rank, suit, suitGlyph: glyph,
+    color, suitOrder: NN_SUIT_ORDER[suit], rankOrder: NN_RANK_ORDER[rank],
+    fromSupply: 'deck', location: { component },
   };
 }
 function nnComponents(deckRemaining) {
@@ -891,7 +911,7 @@ function nnComponents(deckRemaining) {
   const rows = [['p2', 'Player 2', 0], ['p3', 'Player 3', 4], ['p1', 'Player 1', 12]];
   for (const [key, label, y] of rows) {
     comps.push({ kind: 'zone', id: `${key}-bid`, label: `${label} — bid cards`, holds: 'card', at: { x: 0, y, w: 2.25, h: 3.25 } });
-    comps.push({ kind: 'zone', id: `${key}-hand`, label: `${label} — hand`, holds: 'card', at: { x: 2.5, y, w: 12, h: 3.25 } });
+    comps.push({ kind: 'zone', id: `${key}-hand`, label: `${label} — hand`, holds: 'card', sort: ['suitOrder', 'rankOrder'], at: { x: 2.5, y, w: 12, h: 3.25 } });
     comps.push({ kind: 'zone', id: `${key}-won`, label: `${label} — won tricks`, holds: 'card', at: { x: 15, y, w: 2.5, h: 3.25 } });
   }
   return comps;
@@ -947,7 +967,7 @@ function nnStateSection(name, note, { deckRemaining, pieces, scores }) {
   put('nh1-', ['9♠', 'A♥', '8♥', 'J♠', 'Q♣', '6♠'], 'p1-hand');
   put('nh2-', ['7♠', '6♥', 'A♣', '10♣', 'Q♦', '8♦'], 'p2-hand');
   put('nh3-', ['8♠', '7♥', '10♦', '6♦', 'J♣', '9♣', 'K♣'], 'p3-hand');
-  nnStateSection('Mid-game — a trick in the centre', 'Two tricks down: each player has set their three bid-cards aside (their suits encode the bids — a club is 3 tricks, a heart 2, a spade 1, a diamond 0), Player 1 and Player 3 have a won trick each, and a third trick sits in the centre waiting on Player 3. The score counters carry the totals from earlier deals.',
+  nnStateSection('Mid-game — a trick in the centre', 'Two tricks down: each player has set their three bid-cards aside (their suits encode the bids — a club is 3 tricks, a heart 2, a spade 1, a diamond 0), Player 1 and Player 3 have a won trick each, and a third trick sits in the centre waiting on Player 3. The hands line up in their declared sort order — grouped by suit (clubs, hearts, spades, diamonds), ascending rank within a suit — however the cards were dealt or played. The score counters carry the totals from earlier deals.',
     { deckRemaining: 0, pieces, scores: [24, 17, 31] });
 }
 
@@ -993,10 +1013,10 @@ const nnOwnerSummary = summarize(nnPrivateRuntime, 'Tyler');
 const nnOpponentSummary = summarize(nnPrivateRuntime, 'Janelle');
 const nnHandComp = nnOwnerSummary.components.find((c) => c.id === 'p1-hand');
 
-section('ninety-nine', 'Private hand — the owner\'s view', 'A hand zone can be declared a private player area (the zone names its owning seat in the config). Read back as the seat\'s holder, the cards are simply there — faces, colours and all. This is the same summarize() read the live server returns; the fixture table was built and dealt by the engine itself.', (sec) => {
-  sec.appendChild(zoneComponentEl(nnHandComp, makeView(nnOwnerSummary.pieces, [], 'Tyler')));
+section('ninety-nine', 'Private hand — the owner\'s view', 'A hand zone can be declared a private player area (the zone names its owning seat in the config). Read back as the seat\'s holder, the cards are simply there — faces, colours and all. This is the same summarize() read the live server returns; the fixture table was built and dealt by the engine itself. The zone belongs to Tyler\'s seat, so its title carries his name in place of "Player 1" — a claimed seat renames its areas.', (sec) => {
+  sec.appendChild(zoneComponentEl(nnHandComp, makeView(nnOwnerSummary.pieces, [], 'Tyler', nnOwnerSummary.seats)));
 });
 
 section('ninety-nine', 'Private hand — an opponent\'s view', 'The SAME hand, read back as another player: the server returns face-down placeholders and the count — the cards\' identities are not in the payload at all, so no client could show them. The table\'s GM is the one other reader who sees the faces.', (sec) => {
-  sec.appendChild(zoneComponentEl(nnHandComp, makeView(nnOpponentSummary.pieces, [], 'Janelle')));
+  sec.appendChild(zoneComponentEl(nnHandComp, makeView(nnOpponentSummary.pieces, [], 'Janelle', nnOpponentSummary.seats)));
 });

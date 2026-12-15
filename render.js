@@ -125,15 +125,57 @@ function pipEl(entry) {
 // Fill a piece element's inside from its data: a card face when the data
 // is card-shaped, the declared image when there is one, else the label
 // glyph as text (the original rendering).
-// The title for a zone: its label, plus — when the zone holds pieces
+// ---------------------------------------------------------------------------
+// Seat-owned components — a component may declare which seat it belongs
+// to, as config data: `seat: '<seatId>'` is the general declaration,
+// and a private player area's `private: '<seatId>'` names its owning
+// seat in exactly the same way (the engine's seatOfComponent is the
+// same rule server-side). While that seat is CLAIMED, displays of the
+// component's label put the claiming username where the seat's own
+// name stood: "Player 1 — gem pool" reads "Janelle — gem pool", and a
+// label naming the seat by id ("P1 Prestige") reads "Janelle
+// Prestige". The stored label never changes — substitution happens at
+// display time from the seats state, so a seat claimed mid-game
+// renames its areas on the very next render, and an unclaimed seat
+// keeps the generic "Player N" label. `seats` may be the summary's
+// array or a seatId-keyed map; with no seats (or no claim) the label
+// comes back verbatim.
+// ---------------------------------------------------------------------------
+
+export function seatOfComponent(comp) {
+  if (!comp) return null;
+  if (typeof comp.seat === 'string' && comp.seat) return comp.seat;
+  if (typeof comp.private === 'string' && comp.private) return comp.private;
+  return null;
+}
+
+function escapeRegExp(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function componentDisplayLabel(comp, seats) {
+  const label = comp ? comp.label || comp.id : '';
+  const seatId = seatOfComponent(comp);
+  if (!seatId || !seats) return label;
+  const seat = Array.isArray(seats) ? seats.find((s) => s && s.id === seatId) : seats[seatId];
+  if (!seat || !seat.username) return label;
+  if (seat.label && label.includes(seat.label)) {
+    return label.split(seat.label).join(seat.username);
+  }
+  return label.replace(new RegExp(`\\b${escapeRegExp(seatId)}\\b`), seat.username);
+}
+
+// The title for a zone: its label (with the seat-name substitution
+// above, when `seats` is given), plus — when the zone holds pieces
 // this viewer may not see (hidden stubs, redacted server-side because
 // they sit in another player's private area) — the count of what is
 // there: "Player 2 — hand (7 cards)". You can always see HOW MANY
 // cards are in someone's hand, never what they are.
-export function zoneTitleText(comp, piecesHere) {
+export function zoneTitleText(comp, piecesHere, seats) {
+  const base = componentDisplayLabel(comp, seats);
   const hidden = (piecesHere || []).filter((p) => p && p.hidden).length;
-  if (!hidden) return comp.label;
-  return `${comp.label} (${hidden} card${hidden === 1 ? '' : 's'})`;
+  if (!hidden) return base;
+  return `${base} (${hidden} card${hidden === 1 ? '' : 's'})`;
 }
 
 export function fillPiece(el, x) {
@@ -312,6 +354,7 @@ export function pieceEl(piece, env) {
   const drag = { kind: 'piece', pieceId: piece.id };
   const el = document.createElement('div');
   el.className = 'piece' + (e.isPicked(drag) ? ' picked-up' : '');
+  el.dataset.pieceId = piece.id; // turn playback finds pieces by id (web/playback.js)
   fillPiece(el, piece);
   el.style.borderColor =
     isCardData(piece) && piece.bonus && piece.bonus.color ? piece.bonus.color : pieceColor(piece);
@@ -359,6 +402,7 @@ export function ghostPieceEl(ghost, removed = false) {
     'piece ghost' +
     (removed ? ' ghost-removed' : '') +
     (ghost.own ? '' : ' ghost-other');
+  el.dataset.pieceId = piece.id;
   fillPiece(el, piece);
   el.style.borderColor =
     isCardData(piece) && piece.bonus && piece.bonus.color ? piece.bonus.color : pieceColor(piece);
@@ -420,7 +464,7 @@ export function gridComponentEl(comp, view, env) {
   const wrap = document.createElement('div');
   const title = document.createElement('div');
   title.className = 'component-title';
-  title.textContent = comp.label;
+  title.textContent = componentDisplayLabel(comp, view && view.seats);
   wrap.appendChild(title);
   const grid = document.createElement('div');
   grid.className = 'board';
@@ -494,6 +538,82 @@ export function hasZonePosition(piece) {
   return typeof loc.x === 'number' && typeof loc.y === 'number';
 }
 
+// ---------------------------------------------------------------------------
+// Zone sort order — a zone may DECLARE how its pieces line up, as config
+// data: `sort: [keySpec, ...]`, an ordered list of keys read from each
+// piece's own data. A keySpec is either a field path ('points',
+// 'bonus.gem', 'suitOrder' — dotted paths read nested data) whose values
+// compare naturally (numbers numerically, strings lexically), or
+// { key, order: [...] } declaring the canonical order of that key's
+// values when the raw values carry none (a colour's place among colours,
+// say). Where a value's canonical order is numeric it can ride on the
+// piece itself instead — the classic deck's prototypes declare
+// `suitOrder` / `rankOrder` for exactly this. Both forms are plain data;
+// the comparator below is the only machinery, and it knows no game.
+//
+// Sorting is DISPLAY arrangement only: it never rewrites stored state and
+// never generates a movement. It applies where a zone arranges pieces —
+// the auto-arrangement grid and the tight-card fan — and a piece with an
+// explicit in-zone position is exempt in the grid, exactly as it is from
+// auto-arrangement itself. Pieces missing a key settle AFTER pieces that
+// carry it; equal keys keep their arrival order (the sort is stable), so
+// an unsorted-by-that-key pile stays as it landed.
+// ---------------------------------------------------------------------------
+
+export function sortValueAt(piece, path) {
+  let v = piece;
+  for (const part of String(path).split('.')) {
+    if (v == null || typeof v !== 'object') return undefined;
+    v = v[part];
+  }
+  return v;
+}
+
+function compareSortValues(a, b, order) {
+  if (order) {
+    const ia = order.indexOf(a);
+    const ib = order.indexOf(b);
+    if (ia !== -1 || ib !== -1) {
+      if (ia === -1) return 1; // unlisted values settle after listed ones
+      if (ib === -1) return -1;
+      if (ia !== ib) return ia - ib;
+      return 0;
+    }
+    // Neither value is listed: fall through to the natural compare.
+  }
+  if (typeof a === 'number' && typeof b === 'number') return a - b;
+  const sa = String(a);
+  const sb = String(b);
+  return sa < sb ? -1 : sa > sb ? 1 : 0;
+}
+
+export function compareBySort(a, b, spec) {
+  for (const keySpec of spec || []) {
+    const key = typeof keySpec === 'string' ? keySpec : keySpec && keySpec.key;
+    if (!key) continue;
+    const order = typeof keySpec === 'object' && keySpec ? keySpec.order : null;
+    const va = sortValueAt(a, key);
+    const vb = sortValueAt(b, key);
+    if (va == null && vb == null) continue;
+    if (va == null) return 1; // a piece missing the key settles last
+    if (vb == null) return -1;
+    const c = compareSortValues(va, vb, order);
+    if (c !== 0) return c;
+  }
+  return 0;
+}
+
+// The pieces in their zone's declared sort order — a NEW array; the
+// input (live state order) is never mutated. With no declaration the
+// pieces come back in their given order.
+export function sortedPieces(pieces, spec) {
+  if (!Array.isArray(spec) || spec.length === 0) return [...pieces];
+  return pieces
+    .map((piece, i) => ({ piece, i }))
+    .sort((x, y) => compareBySort(x.piece, y.piece, spec) || x.i - y.i)
+    .map(({ piece }) => piece);
+}
+
 export function zoneComponentEl(comp, view, env, opts) {
   const e = envWith(env);
   const wrap = document.createElement('div');
@@ -503,7 +623,7 @@ export function zoneComponentEl(comp, view, env, opts) {
   const zone = document.createElement('div');
   zone.className = 'zone';
   const pieces = view.piecesAt(comp.id);
-  title.textContent = zoneTitleText(comp, pieces);
+  title.textContent = zoneTitleText(comp, pieces, view && view.seats);
   const ghosts = view.ghostsAt(comp.id);
   const removed = view.removedAt(comp.id);
   const allItems = [...pieces, ...ghosts.map((g) => g.piece), ...removed.map((g) => g.piece)];
@@ -521,8 +641,12 @@ export function zoneComponentEl(comp, view, env, opts) {
       el.style.top = `${CARD_PAD}px`;
       zone.appendChild(el);
     };
-    const indexById = new Map(pieces.map((p, i) => [p.id, i]));
-    pieces.forEach((piece, i) => place(pieceEl(piece, e), i));
+    // A zone declaring a sort order fans its cards in that order (the
+    // fan already re-lays every card by index — positions are not read
+    // here); ghosts still extend the row after the real cards.
+    const fanned = sortedPieces(pieces, comp.sort);
+    const indexById = new Map(fanned.map((p, i) => [p.id, i]));
+    fanned.forEach((piece, i) => place(pieceEl(piece, e), i));
     let next = pieces.length;
     for (const ghost of ghosts) place(ghostPieceEl(ghost), next++);
     for (const ghost of removed) {
@@ -552,11 +676,15 @@ export function zoneComponentEl(comp, view, env, opts) {
     el.style.top = `${Math.min(0.8, piece.location.y) * 100}%`;
     zone.appendChild(el);
   };
+  // Positioned pieces keep their spots (exempt from sorting, as from
+  // auto-arrangement); the pieces that flow into the grid line up in the
+  // zone's declared sort order when it declares one.
+  const unpositioned = [];
   pieces.forEach((piece) => {
-    const el = pieceEl(piece, e);
-    if (hasZonePosition(piece)) placeAbsolute(el, piece);
-    else flow.push(el);
+    if (hasZonePosition(piece)) placeAbsolute(pieceEl(piece, e), piece);
+    else unpositioned.push(piece);
   });
+  for (const piece of sortedPieces(unpositioned, comp.sort)) flow.push(pieceEl(piece, e));
   const zoneGhosts = [
     ...ghosts.map((g) => ({ ghost: g, removed: false })),
     ...removed.map((g) => ({ ghost: g, removed: true })),
@@ -733,17 +861,21 @@ export function markerRowsHtml(markers) {
     : '<div class="marker-row"><em>No markers set</em></div>';
 }
 
-// A resource counter row: label, − button, value, + button.
-export function counterRowEl(counter, env) {
+// A resource counter row: label, − button, value, + button. The label
+// takes the seat-name substitution when the caller passes the seats
+// (a seat-owned counter reads "Janelle Prestige" once Janelle sits).
+export function counterRowEl(counter, env, seats) {
   const e = envWith(env);
   const row = document.createElement('div');
   row.className = 'counter-row';
+  row.dataset.counterId = counter.id; // turn playback ticks this row's value (web/playback.js)
   const label = document.createElement('span');
-  label.textContent = counter.label;
+  label.textContent = componentDisplayLabel(counter, seats);
   const minus = document.createElement('button');
   minus.textContent = '−';
   minus.addEventListener('click', () => e.counterDelta(counter, -1));
   const value = document.createElement('strong');
+  value.className = 'counter-value';
   value.textContent = counter.value;
   const plus = document.createElement('button');
   plus.textContent = '+';

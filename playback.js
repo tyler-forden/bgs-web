@@ -1,0 +1,234 @@
+// Board Game Sandbox — turn playback: the pure planning + stepping half.
+//
+// When a poll delivers a NEW completed turn authored by someone else —
+// an opponent's GM-approved turn, a GM-authored entry, another player's
+// completed turn on an open table — the client does not snap straight
+// to the new state: it plays the entry's actions back in recorded
+// order, folding them one at a time from the entry's prevState
+// snapshot, so the viewer SEES the turn happen (a piece travels, a
+// card appears, a counter ticks). This module decides WHAT plays and
+// steps the fold; app.js owns the timers and the DOM animation around
+// each step (FLIP for moves, fade/scale for spawns, fade-out for
+// removals, a number tick for counters). Kept DOM-free so the rules
+// are unit-testable (test/playback.test.js).
+//
+// The rules (Tyler, 15 Dec 2026):
+//   - only entries that ARRIVE after page load — the caller establishes
+//     a baseline (the highest entry seq present at first load) and
+//     everything at or below it is history, never played;
+//   - never the viewer's own actions, never admin entries (seat claims
+//     and the like are table bookkeeping, not turns);
+//   - only COMPLETED entries (a still-open entry is a turn in
+//     progress; it plays once it closes, if it arrived after load);
+//   - an entry plays at most once per page session (the caller keeps
+//     the played set);
+//   - ~300–500ms per visual action, compressed for long turns so a
+//     whole turn stays watchable, with a floor of ~120ms per action;
+//   - playback never disturbs a local GM-table draft and cancels to
+//     the true state the moment the viewer acts or a newer state
+//     arrives — that policy lives in app.js; this module's runner
+//     simply stops when told, and reports a fold that no longer
+//     applies as `broken` so the caller can snap.
+
+// The action types with something to SEE. Everything else in an entry
+// (annotations, markers, seat claims, component adds) still folds —
+// instantly, as part of the neighbouring visual step.
+const VISUAL_TYPES = new Set([
+  'piece_spawned',
+  'piece_moved',
+  'piece_removed',
+  'counter_changed',
+]);
+
+export function isVisualAction(action) {
+  return !!action && VISUAL_TYPES.has(action.type);
+}
+
+// Per-action step time for a turn with `visualCount` visual actions:
+// a comfortable ~420ms each, compressed once a turn runs long so the
+// whole entry stays under ~4.2s, never below the 120ms floor.
+export function stepDurationMs(visualCount) {
+  if (!visualCount || visualCount <= 0) return 0;
+  return Math.max(120, Math.min(420, Math.floor(4200 / visualCount)));
+}
+
+// Which of the held ledger entries should play back now?
+//   entries — the client's merged ledger entries (seq order)
+//   view    — { username, baseline, playedSeqs }
+//     baseline:   highest entry seq present at first load; null until
+//                 established (nothing plays before it is)
+//     playedSeqs: Set (or array) of entry seqs already played or
+//                 deliberately skipped this session
+// Returns play plans in entry order:
+//   { entrySeq, actor, prevState, actions, visualCount, stepMs }
+export function planPlayback(entries, view) {
+  if (!view || view.baseline == null) return [];
+  const played =
+    view.playedSeqs instanceof Set ? view.playedSeqs : new Set(view.playedSeqs || []);
+  const plans = [];
+  for (const entry of entries || []) {
+    if (!entry || typeof entry.seq !== 'number') continue;
+    if (entry.seq <= view.baseline) continue; // history from page load
+    if (entry.open) continue; // a turn still in progress
+    if (entry.admin) continue; // table bookkeeping, not a turn
+    if (!entry.actor || entry.actor === view.username) continue; // never my own
+    if (played.has(entry.seq)) continue; // at most once per session
+    const actions = entry.actions || [];
+    const visualCount = actions.filter(isVisualAction).length;
+    if (visualCount === 0) continue; // nothing to see (e.g. a lone annotation)
+    plans.push({
+      entrySeq: entry.seq,
+      actor: entry.actor,
+      prevState: entry.prevState,
+      actions,
+      visualCount,
+      stepMs: stepDurationMs(visualCount),
+    });
+  }
+  return plans.sort((a, b) => a.entrySeq - b.entrySeq);
+}
+
+// A counter's current value in a summary (null when absent) — the
+// playback driver reads the before/after values of a counter_changed
+// step straight from the folded summaries, so clamping and value-vs-
+// delta are the engine's answers, never re-derived here.
+export function counterValue(summary, counterId) {
+  const comp = (summary.components || []).find((c) => c.id === counterId);
+  return comp && typeof comp.value === 'number' ? comp.value : null;
+}
+
+// Overlay final piece data onto a mid-playback summary. Ledger
+// payloads redact stack-supply contents for non-GM viewers, so a spawn
+// folded from a historical entry can produce a face-down STUB piece
+// where the adopted final state holds the real card. A piece's data
+// never changes after it spawns — only its location moves — so any
+// piece the final state knows in full lends its data to the playback
+// copy, which keeps its (earlier) location. Pieces the final state
+// itself holds only as stubs (another player's private area) stay
+// stubs: playback never shows what the state read would not.
+export function overlaySummaryPieces(summary, finalPieces) {
+  if (!summary || !summary.pieces || !finalPieces) return summary;
+  for (const [id, piece] of Object.entries(summary.pieces)) {
+    const fin = finalPieces[id];
+    if (fin && !fin.hidden && piece && (piece.hidden || piece !== fin)) {
+      summary.pieces[id] = { ...structuredClone(fin), location: piece.location };
+    }
+  }
+  return summary;
+}
+
+// The stepping machine. Constructed with the plans from planPlayback
+// and a `fold(summary, action)` that applies one action and returns
+// { ok, summary, action } (app.js passes the engine fold; the returned
+// action is the enriched one — a spawn's resolved piece rides on it).
+// Each plan starts from its own prevState, so a skipped entry in
+// between (the viewer's own turn) is stepped over cleanly: the next
+// plan's snapshot already includes it.
+//
+//   runner.begin()       → the first plan's prevState summary (the
+//                          "before" frame to render first), or null
+//   runner.advance()     → folds any leading non-visual actions, then
+//                          one visual action, and describes the step:
+//                          { type, pieceId, counter, durationMs,
+//                            entrySeq, actor }
+//                          counter is { id, from, to } for a
+//                          counter_changed step, else null. Returns
+//                          null when playback is finished, cancelled
+//                          or broken.
+//   runner.cancel()      → stops: advance() returns null from now on
+//   runner.broken        → a fold stopped applying (the recorded turn
+//                          no longer fits the snapshots — the caller
+//                          snaps to the true state)
+//   runner.currentSummary() → the latest folded summary
+export function createPlayback(plans, fold) {
+  let planIdx = -1;
+  let actionIdx = 0;
+  let current = null;
+  let cancelled = false;
+  let broken = false;
+  let done = false;
+
+  function startPlan(i) {
+    planIdx = i;
+    actionIdx = 0;
+    current = plans[i] && plans[i].prevState ? structuredClone(plans[i].prevState) : null;
+    if (!current) broken = true;
+  }
+
+  return {
+    get cancelled() {
+      return cancelled;
+    },
+    get broken() {
+      return broken;
+    },
+    get active() {
+      return !cancelled && !broken && !done && planIdx >= 0 && planIdx < plans.length;
+    },
+    get done() {
+      return done;
+    },
+    begin() {
+      if (!plans || plans.length === 0) return null;
+      startPlan(0);
+      return current;
+    },
+    currentSummary() {
+      return current;
+    },
+    cancel() {
+      cancelled = true;
+    },
+    advance() {
+      if (cancelled || broken || done || planIdx < 0) return null;
+      while (planIdx < plans.length) {
+        const plan = plans[planIdx];
+        let stepped = null;
+        while (actionIdx < plan.actions.length) {
+          const raw = plan.actions[actionIdx++];
+          const before = current;
+          const res = fold(before, raw);
+          if (!res || !res.ok) {
+            broken = true;
+            return null;
+          }
+          current = res.summary;
+          if (isVisualAction(raw)) {
+            const action = res.action || raw;
+            const payload = action.payload || {};
+            stepped = {
+              type: raw.type,
+              pieceId:
+                payload.pieceId ||
+                (payload.piece && payload.piece.id) ||
+                null,
+              counter:
+                raw.type === 'counter_changed'
+                  ? {
+                      id: payload.counterId || payload.component,
+                      from: counterValue(before, payload.counterId || payload.component),
+                      to: counterValue(current, payload.counterId || payload.component),
+                    }
+                  : null,
+              durationMs: plan.stepMs,
+              entrySeq: plan.entrySeq,
+              actor: plan.actor,
+            };
+            break;
+          }
+        }
+        if (stepped) return stepped;
+        // This plan folded out (its trailing non-visual actions went
+        // with the last visual step): step into the next plan, whose
+        // prevState already includes everything before it.
+        if (planIdx + 1 < plans.length) startPlan(planIdx + 1);
+        else {
+          done = true;
+          return null;
+        }
+      }
+      done = true;
+      return null;
+    },
+  };
+}

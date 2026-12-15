@@ -40,6 +40,11 @@ import {
   endTurnToasts,
 } from './polling.js';
 import {
+  planPlayback,
+  createPlayback,
+  overlaySummaryPieces,
+} from './playback.js';
+import {
   ghostLegend,
   supplyRowEl,
   gridComponentEl,
@@ -82,6 +87,16 @@ let sendChain = Promise.resolve();
 let draft = null;
 let draftLoaded = false;
 let draftViewCache = null; // the draft's folded engine state, per render cycle
+// Turn playback (web/playback.js): when a poll delivers someone else's
+// NEW completed turn, the board plays its actions back from the
+// entry's prevState instead of snapping. `playback` is the live
+// session ({ runner, timer }); `playbackBaseline` is the highest
+// ledger entry seq present at first load (everything at or below it
+// is history and never plays); `playedEntrySeqs` remembers what this
+// session has played or deliberately skipped.
+let playback = null;
+let playbackBaseline = null;
+let playedEntrySeqs = new Set();
 // Board viewport state, per board component id: the live transform plus
 // whether the initial fit-to-view has happened. Kept outside the DOM
 // because render() rebuilds the board wholesale — the transform must
@@ -104,6 +119,12 @@ function commitUsername(name) {
     draft = null;
     draftViewCache = null;
     draftLoaded = false;
+    // A different name is also a different playback viewer (whose
+    // actions are "own" changes): reset the playback bookkeeping; the
+    // next poll re-baselines from what this name finds on the table.
+    cancelPlayback(false);
+    playbackBaseline = null;
+    playedEntrySeqs = new Set();
   }
   username = name;
   localStorage.setItem('bgs-username', username);
@@ -162,6 +183,7 @@ function showMessage(msg) {
 }
 
 async function act(fn) {
+  cancelPlayback(); // the viewer acting cancels any running playback — snap to the true state
   try {
     showMessage('');
     await fn();
@@ -189,6 +211,9 @@ $('#join-table').addEventListener('click', () =>
 );
 
 function openTable(id) {
+  cancelPlayback(false); // a different table: stop the timers, no snap against the old one
+  playbackBaseline = null;
+  playedEntrySeqs = new Set();
   tableId = id;
   lastSeq = -1;
   lastPendingVersion = 0;
@@ -295,9 +320,25 @@ async function poll(opts = {}) {
     // is the exception: the full ledger replaces what we hold.
     await fetchStateAndLedger(prevSeq, regressed || !!opts.force);
     if (opts.force) unacked = [];
+    // Turn playback bookkeeping (web/playback.js): the first load
+    // establishes the baseline — everything already on the table is
+    // history and never plays. A history rewrite (undo) or a forced
+    // resync re-baselines the same way. A newer state arriving while a
+    // playback is running cancels it — the render below snaps to the
+    // true state — and the fresh arrivals are marked seen, since the
+    // snap already shows their result.
+    if (playbackBaseline === null || regressed || opts.force) {
+      cancelPlayback(false);
+      playbackBaseline = entries.reduce((m, e) => Math.max(m, e.seq), -1);
+      playedEntrySeqs = new Set();
+    } else if (playback) {
+      cancelPlayback(false);
+      for (const p of planPlayback(entries, playbackView())) playedEntrySeqs.add(p.entrySeq);
+    }
     maybeLoadDraft();
     render();
     notifyEndTurnSignals(events, prevSeq);
+    maybeStartPlayback();
   } finally {
     schedulePoll();
   }
@@ -334,6 +375,178 @@ function showToast(text) {
     el.classList.remove('show');
     setTimeout(() => el.remove(), 350);
   }, 4500);
+}
+
+// ---------------------------------------------------------------------------
+// Turn playback — watching someone else's turn happen
+// ---------------------------------------------------------------------------
+// The planning and the fold live in web/playback.js (pure, tested);
+// this section is the DOM half: timers, FLIP animation for moved
+// pieces (screen-space rects, so the board's zoom/pan is respected by
+// construction), fade/scale for spawns, a fading clone for removals,
+// and a number tick for counters. Playback renders through the
+// ordinary render() — effectiveSummary() serves the runner's folded
+// mid-playback summary — and always ends by snapping to the adopted
+// summary, so what settles on screen is exactly the server's state.
+
+function playbackView() {
+  return { username, baseline: playbackBaseline, playedSeqs: playedEntrySeqs };
+}
+
+// One fold step for the runner: the engine fold over summaries, plus
+// the piece-data overlay — a spawn folded from a redacted historical
+// payload can carry stub data where the adopted final state holds the
+// real piece (a piece's data never changes after it spawns).
+function playbackFold(foldSummary, action) {
+  const res = applyToSummary(foldSummary, action);
+  if (!res.ok) return res;
+  overlaySummaryPieces(res.summary, summary ? summary.pieces : null);
+  return res;
+}
+
+function maybeStartPlayback() {
+  if (playback || !summary || playbackBaseline === null) return;
+  const plans = planPlayback(entries, playbackView());
+  if (plans.length === 0) return;
+  for (const p of plans) playedEntrySeqs.add(p.entrySeq);
+  // Never disturb a local draft: the poll's render already snapped the
+  // public state in under the draft, and the turns are marked seen
+  // above so they don't replay stale once the draft is gone.
+  if (draft && draft.actions.length > 0) return;
+  const runner = createPlayback(plans, playbackFold);
+  if (!runner.begin()) return;
+  playback = { runner, timer: null };
+  render(); // the "before" frame: the first entry's prevState
+  playback.timer = setTimeout(playbackStep, 280);
+}
+
+function playbackStep() {
+  if (!playback) return;
+  const before = capturePieceEls();
+  const step = playback.runner.advance();
+  if (!step) {
+    finishPlayback();
+    return;
+  }
+  render();
+  animatePlaybackStep(step, before);
+  if (playback) playback.timer = setTimeout(playbackStep, step.durationMs);
+}
+
+function finishPlayback() {
+  if (!playback) return;
+  clearTimeout(playback.timer);
+  playback = null;
+  render(); // settle on the adopted summary — the server's true state
+}
+
+// Cancel a running playback (the viewer acted, a newer state arrived,
+// the table or the viewer changed). With snap, the board immediately
+// renders the adopted summary.
+function cancelPlayback(snap = true) {
+  if (!playback) return;
+  clearTimeout(playback.timer);
+  playback.runner.cancel();
+  playback = null;
+  if (snap) render();
+}
+
+// The live piece elements (ghosts excluded — a ghost is an overlay,
+// not the piece), keyed by piece id, with their screen rects: the
+// "before" picture a step's animation starts from.
+function capturePieceEls() {
+  const map = new Map();
+  for (const el of document.querySelectorAll('[data-piece-id]')) {
+    if (el.classList.contains('ghost')) continue;
+    if (!map.has(el.dataset.pieceId)) {
+      map.set(el.dataset.pieceId, { el, rect: el.getBoundingClientRect() });
+    }
+  }
+  return map;
+}
+
+function findPieceEl(pieceId) {
+  for (const el of document.querySelectorAll('[data-piece-id]')) {
+    if (el.dataset.pieceId === pieceId && !el.classList.contains('ghost')) return el;
+  }
+  return null;
+}
+
+// A piece element's local unit scale: inside a board surface the
+// zoom transform scales it, so a screen-space delta converts back
+// through the surface's own scale; off-board pieces sit at scale 1.
+function elementScale(el) {
+  const surface = el.closest('.board-surface');
+  if (!surface || !surface.offsetWidth) return 1;
+  return surface.getBoundingClientRect().width / surface.offsetWidth || 1;
+}
+
+function animatePlaybackStep(step, before) {
+  if (step.type === 'piece_moved' && step.pieceId) {
+    const el = findPieceEl(step.pieceId);
+    const from = before.get(step.pieceId);
+    if (el && from) {
+      const now = el.getBoundingClientRect();
+      const scale = elementScale(el);
+      const dx = (from.rect.left - now.left) / scale;
+      const dy = (from.rect.top - now.top) / scale;
+      if (dx || dy) {
+        // FLIP: start the piece where it was, then let it travel.
+        el.style.transition = 'none';
+        el.style.transform = `translate(${dx}px, ${dy}px)`;
+        requestAnimationFrame(() => {
+          el.style.transition = `transform ${step.durationMs}ms ease`;
+          el.style.transform = '';
+        });
+      }
+    }
+  } else if (step.type === 'piece_spawned' && step.pieceId) {
+    const el = findPieceEl(step.pieceId);
+    if (el) {
+      el.style.animationDuration = `${step.durationMs}ms`;
+      el.classList.add('pb-spawn');
+    }
+  } else if (step.type === 'piece_removed' && step.pieceId) {
+    const from = before.get(step.pieceId);
+    if (from) {
+      // The real element is gone in the new render: a fixed-position
+      // clone at its last rect fades away in its place.
+      const clone = from.el.cloneNode(true);
+      clone.classList.add('pb-removal');
+      clone.style.left = `${from.rect.left}px`;
+      clone.style.top = `${from.rect.top}px`;
+      clone.style.width = `${from.rect.width}px`;
+      clone.style.height = `${from.rect.height}px`;
+      document.body.appendChild(clone);
+      requestAnimationFrame(() => clone.classList.add('pb-removal-out'));
+      setTimeout(() => clone.remove(), step.durationMs + 60);
+    }
+  } else if (step.type === 'counter_changed' && step.counter && step.counter.id) {
+    tickCounterValue(step);
+  }
+}
+
+// Tick a counter row's displayed value from the step's old value to
+// its new one across the step (the values themselves are the engine's,
+// read from the folded summaries by the runner).
+function tickCounterValue(step) {
+  const { id, from, to } = step.counter;
+  if (from === null || to === null || from === to) return;
+  let row = null;
+  for (const el of document.querySelectorAll('[data-counter-id]')) {
+    if (el.dataset.counterId === id) row = el;
+  }
+  const valueEl = row ? row.querySelector('.counter-value') : null;
+  if (!valueEl) return;
+  const started = performance.now();
+  const duration = Math.max(60, step.durationMs - 40);
+  const tick = (now) => {
+    const t = Math.min(1, (now - started) / duration);
+    valueEl.textContent = String(Math.round(from + (to - from) * t));
+    if (t < 1 && document.contains(valueEl)) requestAnimationFrame(tick);
+    else valueEl.textContent = String(to);
+  };
+  requestAnimationFrame(tick);
 }
 
 // ---------------------------------------------------------------------------
@@ -543,6 +756,7 @@ function draftAction(type, payload) {
 // The one routing decision every movement gesture goes through: draft
 // locally on a GM table (as a non-GM player), optimistic elsewhere.
 function routeAction(type, payload) {
+  cancelPlayback(); // my own gesture cancels any running playback — snap first
   if (draftMode()) return draftAction(type, payload);
   return optimisticAction(type, payload);
 }
@@ -550,10 +764,18 @@ function routeAction(type, payload) {
 // The summary the board actually renders from: with a draft in progress
 // it is the public summary with the draft's folded state laid over it —
 // the draft's pieces ARE the pieces on this screen, solid and real.
+// Below the draft, a running turn playback renders its folded
+// mid-playback summary instead of the adopted one.
 function effectiveSummary() {
-  if (!draft || draft.actions.length === 0) return summary;
-  if (!draftViewCache) draftViewCache = draftState(draft);
-  return summaryWithState(summary, draftViewCache);
+  if (draft && draft.actions.length > 0) {
+    if (!draftViewCache) draftViewCache = draftState(draft);
+    return summaryWithState(summary, draftViewCache);
+  }
+  if (playback) {
+    const mid = playback.runner.currentSummary();
+    if (mid) return mid;
+  }
+  return summary;
 }
 
 // Submit turn: the whole draft as one batch. On success the turn is the
@@ -977,7 +1199,10 @@ function render() {
 
   // The builders in web/render.js draw everything below; this env wires
   // them to the live table (pick-up state, drop targets, server actions).
-  const view = { piecesAt, ghostsAt, removedAt };
+  // The view also carries the seats: builders substitute a claiming
+  // player's name into their seat-owned components' labels at display
+  // time (web/render.js's componentDisplayLabel).
+  const view = { piecesAt, ghostsAt, removedAt, seats: vs.seats };
   const env = {
     isPicked,
     anyPicked: () => pickedUp !== null,
@@ -1127,7 +1352,7 @@ function render() {
   const countersEl = $('#counters');
   countersEl.innerHTML = '';
   for (const counter of counters) {
-    countersEl.appendChild(counterRowEl(counter, env));
+    countersEl.appendChild(counterRowEl(counter, env, vs.seats));
   }
 
   // --- Game master block (GM-run tables only) -------------------------------------
