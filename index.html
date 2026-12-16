@@ -6,96 +6,124 @@
 <title>Board Game Sandbox</title>
 <link rel="stylesheet" href="style.css">
 </head>
-<body>
+<body class="table-page">
 <header>
   <div class="header-row">
     <button id="menu-btn" class="menu-btn" aria-label="Menu" aria-haspopup="true">☰</button>
-    <h1>🎲 Board Game Sandbox</h1>
+    <h1 id="game-title">🎲 Board Game Sandbox</h1>
+    <span id="turn-pill" class="turn-pill" hidden></span>
   </div>
   <nav id="menu" class="menu" hidden>
     <a class="menu-item" href="/create.html">➕ New game</a>
     <a class="menu-item" href="/gallery.html">Component gallery</a>
     <a class="menu-item" href="/games.html">Games</a>
     <a class="menu-item" href="/lab.html">Game lab</a>
+    <a class="menu-item" href="/join.html">🚪 Join a game</a>
+    <a class="menu-item" id="menu-change-name" href="/name.html?edit=1">✏️ Change name</a>
   </nav>
-  <div class="table-bar">
-    <label>Username
-      <input id="username" type="text" placeholder="e.g. tyler" autocomplete="off">
-    </label>
-    <span class="join">
-      <input id="join-id" type="text" placeholder="table id (e.g. t-abc123)" autocomplete="off">
-      <button id="join-table">Join table</button>
-    </span>
-    <span id="table-id-label" class="table-id"></span>
-  </div>
-  <p class="hint">A generic table: anyone can move anything — the ledger records who did it,
-     and the GM (human or AI) interprets what the movements mean for the game being played.
-     Two windows = two players; usernames are unique per table — no accounts, no passwords.</p>
 </header>
 
 <main id="table-area" hidden>
   <section class="board-column">
+    <div id="canvas-legend" class="canvas-legend" hidden></div>
     <div id="supplies"></div>
     <div id="ghost-legend" class="ghost-legend" hidden></div>
     <div id="components"></div>
   </section>
-
-  <aside class="side-panel">
-    <div class="panel-block">
-      <h2>Table</h2>
-      <div id="status"></div>
-      <div id="seats"></div>
-      <div id="markers"></div>
-      <div class="actions">
-        <button id="pass-turn">Pass turn</button>
-        <button id="end-turn">End turn</button>
-        <button id="draft-undo" hidden>↩ Undo draft</button>
-        <button id="draft-redo" hidden>↪ Redo draft</button>
-        <button id="discard-draft" hidden>Discard draft</button>
-        <button id="undo-turn">Undo last turn</button>
-        <button id="replay-turn">Replay last turn</button>
-      </div>
-      <p id="message" class="message"></p>
-    </div>
-    <div class="panel-block" id="gm-block" hidden>
-      <h2 class="accordion-heading">
-        <button id="gm-toggle" class="accordion-toggle" type="button"
-                aria-expanded="false" aria-controls="gm-body">
-          <span class="accordion-chevron" aria-hidden="true">▸</span>
-          Game master
-        </button>
-      </h2>
-      <div id="gm-body" hidden>
-        <div id="gm-info"></div>
-        <div id="gm-brief-view" class="brief-view"></div>
-        <div id="pending-list"></div>
-        <div id="pass-play" class="pass-play" hidden>
-          <label>Pass play to
-            <select id="pass-target"></select>
-          </label>
-          <button id="pass-play-btn">Pass play</button>
-        </div>
-      </div>
-    </div>
-    <div class="panel-block" id="counters-block" hidden>
-      <h2>Counters</h2>
-      <div id="counters"></div>
-    </div>
-    <div class="panel-block">
-      <h2>Annotate</h2>
-      <div class="annotate-row">
-        <input id="annotation-text" type="text" placeholder="Ruling or note for the ledger…" autocomplete="off">
-        <button id="add-annotation">Add</button>
-      </div>
-    </div>
-    <div class="panel-block">
-      <h2>Ledger</h2>
-      <div id="ledger" class="ledger"></div>
-    </div>
-  </aside>
 </main>
 
-<p id="no-table" class="hint">Create a table or join one with its id to begin.</p>
+<div id="chat-bar" class="chat-bar" hidden>
+  <button id="chat-bar-open" class="chat-bar-main" type="button">
+    <span class="chat-bar-icon" aria-hidden="true">💬</span>
+    <span id="chat-bar-latest" class="chat-bar-latest">Chat</span>
+    <span class="chat-bar-chev" aria-hidden="true">⌃</span>
+  </button>
+  <button id="chat-bar-table" class="chat-bar-tablebtn" type="button">Table</button>
+</div>
+
+<div id="sheet-scrim" class="sheet-scrim" hidden></div>
+<div id="sheet" class="sheet" hidden>
+  <div class="sheet-head">
+    <div class="sheet-tabs" role="group" aria-label="Table sheet views">
+      <button id="sheet-tab-table" type="button">Table</button>
+      <button id="sheet-tab-chat" type="button">Chat</button>
+      <button id="sheet-tab-ledger" type="button">Ledger</button>
+    </div>
+    <button id="sheet-close" class="sheet-close" type="button" aria-label="Close panel">⌄</button>
+  </div>
+  <div class="sheet-body">
+    <aside class="side-panel" id="sheet-table-view">
+      <div class="panel-block">
+        <h2>Table</h2>
+        <div id="status"></div>
+        <div id="seats"></div>
+        <div id="markers"></div>
+        <div class="actions">
+          <button id="pass-turn">Pass turn</button>
+          <button id="end-turn">End turn</button>
+          <button id="draft-undo" hidden>↩ Undo draft</button>
+          <button id="draft-redo" hidden>↪ Redo draft</button>
+          <button id="discard-draft" hidden>Discard draft</button>
+          <button id="undo-turn">Undo last turn</button>
+          <button id="replay-turn">Replay last turn</button>
+        </div>
+        <p id="message" class="message"></p>
+      </div>
+      <div class="panel-block" id="gm-block" hidden>
+        <h2 class="accordion-heading">
+          <button id="gm-toggle" class="accordion-toggle" type="button"
+                  aria-expanded="false" aria-controls="gm-body">
+            <span class="accordion-chevron" aria-hidden="true">▸</span>
+            Game master
+          </button>
+        </h2>
+        <div id="gm-body" hidden>
+          <div id="gm-info"></div>
+          <div id="gm-brief-view" class="brief-view"></div>
+          <div id="pending-list"></div>
+          <div id="pass-play" class="pass-play" hidden>
+            <label>Pass play to
+              <select id="pass-target"></select>
+            </label>
+            <button id="pass-play-btn">Pass play</button>
+          </div>
+        </div>
+      </div>
+      <div class="panel-block" id="counters-block" hidden>
+        <h2>Counters</h2>
+        <div id="counters"></div>
+      </div>
+      <div class="panel-block">
+        <h2>Annotate</h2>
+        <div class="annotate-row">
+          <input id="annotation-text" type="text" placeholder="Ruling or note for the ledger…" autocomplete="off">
+          <button id="add-annotation">Add</button>
+        </div>
+      </div>
+    </aside>
+    <div id="sheet-chat-view" hidden>
+      <div class="panel-block">
+        <h2>Chat</h2>
+        <div class="chat-row">
+          <input id="chat-text" type="text" placeholder="Message the table — ask the GM about the rules…" autocomplete="off" maxlength="500">
+          <button id="send-chat">Send</button>
+        </div>
+        <div id="chat-ledger" class="ledger"></div>
+      </div>
+    </div>
+    <div id="sheet-ledger-view" hidden>
+      <div class="panel-block">
+        <h2>Ledger</h2>
+        <div class="ledger-filter" role="group" aria-label="Ledger view">
+          <button id="ledger-view-all" type="button">All</button>
+          <button id="ledger-view-chat" type="button">Chat only</button>
+          <button id="ledger-view-ledger" type="button">Ledger only</button>
+        </div>
+        <div id="ledger" class="ledger"></div>
+      </div>
+    </div>
+  </div>
+</div>
 
 <div id="toasts" class="toasts" aria-live="polite"></div>
 

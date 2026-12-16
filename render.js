@@ -1138,12 +1138,16 @@ export function zoneComponentEl(comp, view, env, opts) {
 // Pixels per board unit at scale 1.
 export const BOARD_UNIT = 48;
 
-// Is this component placed on this board? Counters never sit on a board
-// (they belong to the side panel), and a component with no usable `at`
-// is unplaced — it renders in the stacked list exactly as before.
+// Is this component placed on this board? A component with no usable
+// `at` is unplaced — it renders in the stacked list exactly as before.
+// A COUNTER with a usable `at` IS placed (Tyler, 16 Dec 2026 — the
+// canvas evolution: counters and readouts move onto the canvas as
+// tiles when the setup declares them there); a counter without one
+// stays in the side panel / table sheet, exactly as counters always
+// have. Placement remains pure declaration — nothing is inferred.
 export function placedOnBoard(comp, board) {
   if (!comp || !board || comp.id === board.id) return false;
-  if (comp.kind === 'board' || comp.kind === 'counter') return false;
+  if (comp.kind === 'board') return false;
   const at = comp.at;
   if (!at || typeof at !== 'object') return false;
   if (at.board != null && at.board !== board.id) return false;
@@ -1194,8 +1198,9 @@ export function frameEl(comp, view) {
   return el;
 }
 
-// The builder for one board-placeable component, by kind. (Boards and
-// counters are never children of a board.) `opts` carries board context
+// The builder for one board-placeable component, by kind. (Boards are
+// never children of a board; counters are children when the setup
+// places them — see placedOnBoard.) `opts` carries board context
 // (the slot's pixel size) for builders that adapt to their slot.
 export function componentEl(comp, view, env, opts) {
   if (comp.kind === 'grid') return gridComponentEl(comp, view, env);
@@ -1203,6 +1208,7 @@ export function componentEl(comp, view, env, opts) {
   if (comp.kind === 'supply') return supplyRowEl(comp, env, view && view.seats);
   if (comp.kind === 'scorecard') return scorecardEl(comp, view, env);
   if (comp.kind === 'readout') return readoutEl(comp, view, env);
+  if (comp.kind === 'counter') return counterTileEl(comp, view, env);
   if (comp.kind === 'frame') return frameEl(comp, view, env);
   return null;
 }
@@ -1399,6 +1405,117 @@ export function counterRowEl(counter, env, seats) {
   return row;
 }
 
+// A counter as an on-canvas TILE: the same counter the panel row
+// shows (label with the seat-name rule, the value, −/+ steppers wired
+// to the same env.counterDelta), drawn as a board tile for a setup
+// that places the counter on its board (see placedOnBoard). It
+// carries the same data-counter-id + .counter-value hooks as the
+// panel row, so turn playback ticks the tile's value in place — a
+// counter renders in exactly ONE home (tile when placed, panel row
+// otherwise), never both.
+export function counterTileEl(counter, view, env) {
+  const e = envWith(env);
+  const tile = document.createElement('div');
+  tile.className = 'counter-tile';
+  tile.dataset.counterId = counter.id; // turn playback ticks this tile's value
+  tile.dataset.componentId = counter.id;
+  const label = document.createElement('span');
+  label.className = 'counter-tile-label';
+  label.textContent = componentDisplayLabel(counter, view && view.seats);
+  const value = document.createElement('strong');
+  value.className = 'counter-value';
+  value.textContent = counter.value;
+  const btns = document.createElement('span');
+  btns.className = 'counter-tile-btns';
+  const minus = document.createElement('button');
+  minus.type = 'button';
+  minus.textContent = '−';
+  minus.setAttribute('aria-label', `Decrease ${label.textContent}`);
+  minus.addEventListener('click', () => e.counterDelta(counter, -1));
+  const plus = document.createElement('button');
+  plus.type = 'button';
+  plus.textContent = '+';
+  plus.setAttribute('aria-label', `Increase ${label.textContent}`);
+  plus.addEventListener('click', () => e.counterDelta(counter, 1));
+  btns.append(minus, plus);
+  tile.append(label, value, btns);
+  return tile;
+}
+
+// ---------------------------------------------------------------------------
+// Canvas legend + header turn pill — small generic derivations from
+// the summary, shared by the table page's chrome (Tyler, 16 Dec
+// 2026). Neither interprets a game: both read only what the state
+// declares — seats, the supplies' seat declarations, the turn marker,
+// the phase shape.
+// ---------------------------------------------------------------------------
+
+// The symbol each seat plays with, where the setup declares one: a
+// SUPPLY that declares the seat (the same `seat` declaration
+// seatOfComponent reads) whose piece prototype's label is a short
+// glyph (1–2 characters — a mark like ✕ or ○, never a word). Returns
+// a Map seatId -> glyph; seats with no declared glyph are absent.
+export function seatSymbols(components) {
+  const out = new Map();
+  for (const comp of components || []) {
+    if (!comp || comp.kind !== 'supply') continue;
+    const seatId = seatOfComponent(comp);
+    if (!seatId || out.has(seatId)) continue;
+    const glyph = comp.piece && typeof comp.piece.label === 'string' ? comp.piece.label : '';
+    if (glyph && [...glyph].length <= 2) out.set(seatId, glyph);
+  }
+  return out;
+}
+
+// The legend strip's items: one per seat, in seat order — the seat's
+// display name (the claiming player's username, else the seat's
+// label) and its declared symbol, if any. The strip only earns its
+// place when at least one seat carries a symbol (the strip exists to
+// say who plays which mark); a table whose seats declare no symbols
+// gets no strip — its frames and labels already say who is who.
+export function legendItems(summary) {
+  if (!summary || !Array.isArray(summary.seats)) return [];
+  const symbols = seatSymbols(summary.components);
+  if (summary.seats.every((s) => !symbols.has(s.id))) return [];
+  return summary.seats.map((seat) => ({
+    seatId: seat.id,
+    name: seat.username || seat.label || seat.id,
+    symbol: symbols.get(seat.id) || null,
+    isCurrent: !!seat.username && seat.username === (summary.markers || {}).current_turn,
+  }));
+}
+
+// The header turn pill's text, mirroring what the status line derives
+// (statusText above): the simultaneous-phase shape first, then the
+// turn marker, then the viewer's own turn waiting on the GM. Returns
+// null when the state carries no turn information worth a pill.
+export function turnPillText(summary, username) {
+  if (!summary) return null;
+  const symbols = seatSymbols(summary.components);
+  const symbolFor = (name) => {
+    const seat = (summary.seats || []).find((s) => s.username === name);
+    return seat && symbols.has(seat.id) ? `${symbols.get(seat.id)} ` : '';
+  };
+  const awaiting = summary.awaiting;
+  if (awaiting) {
+    if (awaiting.locked) return 'Waiting for the GM';
+    if (Array.isArray(awaiting.remaining) && awaiting.remaining.length > 0) {
+      return awaiting.remaining.map((n) => `${symbolFor(n)}${n}`).join(' · ') + ' to move';
+    }
+    return 'Waiting for the GM';
+  }
+  // A submitted turn of mine waiting on the GM outranks the marker:
+  // the marker still names me (play passes only when the GM rules),
+  // but what the table is actually waiting on is the ruling.
+  const mine = (summary.pending || []).find(
+    (p) => p.actor === username && p.status === 'pending' && !p.open
+  );
+  if (mine) return 'Waiting for the GM';
+  const turn = summary.markers ? summary.markers.current_turn : null;
+  if (turn) return `${symbolFor(turn)}${turn} to move`;
+  return null;
+}
+
 // ---------------------------------------------------------------------------
 // Scorecard — a grid of fillable text cells: rows down the left (the
 // component's declared `rows`), one column per SEAT across the top
@@ -1584,22 +1701,78 @@ export function pendingEntryEl(p, iAmGm, env) {
   return block;
 }
 
+// A chat entry: a standalone entry whose actions are all chat_posted
+// (the engine's entryIsChat, mirrored here for the client — chat is
+// recognised by its actions, never by a flag on the entry).
+export function isChatEntry(entry) {
+  return (
+    !!entry &&
+    Array.isArray(entry.actions) &&
+    entry.actions.length > 0 &&
+    entry.actions.every((a) => a.type === 'chat_posted')
+  );
+}
+
+// The ledger view filter (Tyler, 16 Dec 2026): chat sits inline in the
+// ledger, and the reader chooses what to look at — 'all' (everything,
+// in order), 'chat' (messages only), 'ledger' (game entries only).
+// Filtering is a VIEW choice over the entries as served: entry and
+// action numbering come from the entries themselves, so a filtered
+// view keeps the true numbers (a chat line still shows its real #seq,
+// a turn still shows its real turn number).
+export const LEDGER_VIEWS = ['all', 'chat', 'ledger'];
+export function filterLedgerEntries(entries, view) {
+  if (view === 'chat') return entries.filter(isChatEntry);
+  if (view === 'ledger') return entries.filter((e) => !isChatEntry(e));
+  return entries;
+}
+
+// The viewer's ledger-view choice persists across visits, the same
+// localStorage pattern as the GM accordion (web/accordion.js): a
+// storage failure (private mode, quota) just means the choice is not
+// remembered — the default 'all' applies.
+export const LEDGER_VIEW_KEY = 'bgs-ledger-view';
+export function loadLedgerView(storage) {
+  try {
+    const v = storage && storage.getItem(LEDGER_VIEW_KEY);
+    return LEDGER_VIEWS.includes(v) ? v : 'all';
+  } catch {
+    return 'all';
+  }
+}
+export function saveLedgerView(storage, view) {
+  if (!LEDGER_VIEWS.includes(view)) return;
+  try {
+    if (storage) storage.setItem(LEDGER_VIEW_KEY, view);
+  } catch {
+    /* persistence is best-effort */
+  }
+}
+
 // One ledger entry: a turn's header (turn number, player, GM-approved
 // stamp, action count — or "Table admin" for seat-claim entries), the
 // entry's timestamp as a quiet trailing label (time of day under 18
 // hours old, "x days ago" beyond that — web/timefmt.js), and its
-// actions, annotations in italic purple.
+// actions, annotations in italic purple. A CHAT entry renders as a
+// chat block instead: a "Chat — <name>" header (same timestamp label)
+// and each message as a line with the speaker's name in bold —
+// visually distinct from game actions, so conversation reads as
+// conversation in the middle of the history.
 export function ledgerEntryEl(entry) {
+  const chat = isChatEntry(entry);
   const block = document.createElement('div');
-  block.className = 'entry' + (entry.open ? ' open' : '') + (entry.admin ? ' admin' : '');
+  block.className =
+    'entry' + (entry.open ? ' open' : '') + (entry.admin ? ' admin' : '') + (chat ? ' chat-entry' : '');
   const head = document.createElement('div');
   head.className = 'entry-head';
   head.textContent = entry.admin
     ? `Table admin — ${entry.actor}`
-    : `Turn ${entry.seq + 1} — ${entry.actor}` +
-      (entry.open ? ' · open' : '') +
-      (entry.approvedFrom ? ' · GM-approved' : '') +
-      ` · ${entry.actions.length} action${entry.actions.length === 1 ? '' : 's'}`;
+    : chat
+      ? `Chat — ${entry.actor}`
+      : `Turn ${entry.seq + 1} — ${entry.actor}` +
+        (entry.open ? ' · open' : '') +
+        (entry.approvedFrom ? ' · GM-approved' : '') +
+        ` · ${entry.actions.length} action${entry.actions.length === 1 ? '' : 's'}`;
   const when = entryTimeLabel(entry);
   if (when) {
     const span = document.createElement('span');
@@ -1614,7 +1787,16 @@ export function ledgerEntryEl(entry) {
     const li = document.createElement('li');
     if (a.type === 'annotation') li.className = 'annotation';
     li.innerHTML = `<span class="seq">#${a.seq}</span>`;
-    li.appendChild(document.createTextNode(a.text || a.type));
+    if (a.type === 'chat_posted') {
+      li.className = 'chat';
+      const who = document.createElement('span');
+      who.className = 'chat-who';
+      who.textContent = `${a.actor}: `;
+      li.appendChild(who);
+      li.appendChild(document.createTextNode((a.payload && a.payload.text) || a.text || ''));
+    } else {
+      li.appendChild(document.createTextNode(a.text || a.type));
+    }
     ul.appendChild(li);
   }
   block.appendChild(ul);

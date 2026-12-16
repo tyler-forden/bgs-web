@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Join a game — Board Game Sandbox</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>🎲 Board Game Sandbox</h1>
+</header>
+
+<main class="create-page">
+  <section class="panel-block">
+    <h2>Join a game</h2>
+    <p class="hint">Paste a table link or type the table id. No accounts, no passwords.</p>
+    <form id="join-form" class="join-form">
+      <label>Table id or link
+        <input id="join-input" type="text" placeholder="e.g. t-abc123 — or paste the whole link" autocomplete="off">
+      </label>
+      <label>Your name
+        <input id="join-name" type="text" placeholder="e.g. Janelle" autocomplete="off">
+      </label>
+      <button id="join-submit" type="submit">Join table</button>
+    </form>
+    <p id="message" class="message"></p>
+    <p class="hint">or pick from <a href="/games.html">your games</a> · <a href="/create.html">start a new game</a></p>
+  </section>
+</main>
+
+<script type="module" src="join.js"></script>
+</body>
+</html>

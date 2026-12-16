@@ -101,6 +101,9 @@ export function createBoardEnv() {
 
     vp.addEventListener('pointerdown', (ev) => {
       if (ev.target.closest('.board-controls')) return;
+      // The floating action cluster (app.js) is chrome too: a press on
+      // Submit / a draft button is a button press, never a board pan.
+      if (ev.target.closest('.board-actions')) return;
       pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
       if (pointers.size === 2) {
         const [a, b] = [...pointers.values()];

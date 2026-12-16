@@ -20,6 +20,13 @@
 //
 // Pure functions only — no DOM, no fetch — so test/ghost.test.js can
 // exercise them under Node.
+//
+// One caller note (16 Dec 2026): the table page no longer sends the
+// viewer's OWN submitted turns here — app.js folds those into the
+// rendered state itself (optimistic.js foldOwnPendingTurns, at Tyler's
+// request: own submitted moves show as final state, not ghosts). This
+// module still serves open entries, own entries that no longer fold
+// cleanly, and the GM's view of other players' pending turns.
 
 // Fold one pending entry's piece actions over its prevState pieces.
 // Returns a NEW pieces map (pieceId -> piece); inputs are not mutated.

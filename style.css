@@ -561,7 +561,10 @@ main { display: flex; gap: 1.5rem; align-items: flex-start; flex-wrap: wrap; }
 }
 .board-controls {
   position: absolute;
-  top: 8px; right: 8px;
+  /* Bottom-right since the canvas evolution (16 Dec 2026): the zoom
+     controls share the corner with the floating action cluster the
+     table page parks above them — one floating control group. */
+  bottom: 8px; right: 8px;
   z-index: 6;
   display: flex; align-items: center; gap: 4px;
   background: rgba(255, 255, 255, .93);
@@ -705,3 +708,273 @@ main { display: flex; gap: 1.5rem; align-items: flex-start; flex-wrap: wrap; }
 .log li { padding: .2rem 0; border-bottom: 1px solid #f5f5f5; }
 .log li.annotation { font-style: italic; color: #4a148c; }
 .log .seq { color: #999; font-family: ui-monospace, monospace; margin-right: .4rem; }
+
+/* Chat — the composer above the ledger, and chat entries inside it.
+   A chat entry sits inline in the history but reads as conversation:
+   a soft blue block, the speaker's name in bold on each message line. */
+.chat-row { display: flex; gap: .5rem; }
+.chat-row input { flex: 1; padding: .35rem .5rem; border: 1px solid #bbb; border-radius: 6px; }
+.entry.chat-entry { background: #eef4fb; border-radius: 6px; padding-left: .4rem; padding-right: .4rem; }
+.entry.chat-entry .entry-head { color: #20507a; }
+.log li.chat { color: #17354d; }
+.log li.chat .chat-who { font-weight: 700; }
+/* The ledger view filter (All / Chat only / Ledger only). */
+.ledger-filter { display: flex; gap: .35rem; margin-bottom: .45rem; }
+.ledger-filter button {
+  padding: .25rem .6rem; border: 1px solid #bbb; border-radius: 999px;
+  background: #fff; color: #444; font-size: .82rem; cursor: pointer;
+}
+.ledger-filter button.active { background: #20507a; border-color: #20507a; color: #fff; }
+
+/* ===========================================================================
+   The canvas-evolution shell (Tyler, 16 Dec 2026) — the table page only
+   (body.table-page; every other page keeps the chrome it always had).
+   A fixed full-viewport shell: a slim header slice (hamburger, the
+   game's name, the turn pill), the canvas filling what remains, and
+   the chat bar along the bottom. The page itself never scrolls away
+   from the canvas; the old side panel lives in a bottom sheet that
+   pops up over the canvas, and the turn actions float on the canvas.
+   =========================================================================== */
+body.table-page {
+  max-width: none;
+  margin: 0;
+  padding: 0;
+  height: 100vh;
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.table-page header {
+  position: relative;
+  flex: 0 0 auto;
+  padding: .45rem .6rem;
+  background: #fff;
+  border-bottom: 1px solid #ddd;
+  z-index: 40;
+}
+.table-page header h1 { font-size: 1.1rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.table-page .menu { position: absolute; top: calc(100% + 4px); left: .5rem; z-index: 95; margin: 0; }
+.turn-pill {
+  margin-left: auto;
+  flex: 0 0 auto;
+  padding: .3rem .7rem;
+  border-radius: 999px;
+  background: #20507a;
+  color: #fff;
+  font-size: .85rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.turn-pill[hidden] { display: none; }
+.table-page main {
+  flex: 1 1 auto;
+  min-height: 0;
+  flex-wrap: nowrap;
+  /* Flush (Tyler, 16 Dec 2026): no padding — the canvas stretches
+     edge-to-edge between the header slice and the chat bar. */
+  padding: 0;
+  gap: 0;
+}
+.table-page .board-column {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+.table-page #supplies { flex: 0 0 auto; }
+.table-page #components {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+}
+.table-page .board-viewport {
+  flex: 1 1 auto;
+  height: auto;
+  min-height: 220px;
+  margin-top: 0;
+  /* Flush (Tyler, 16 Dec 2026): square corners on all four sides and
+     no frame border — the canvas meets the shell edge-to-edge. */
+  border: none;
+  border-radius: 0;
+}
+.table-page .board-surface { border-radius: 0; box-shadow: none; }
+/* Stacked (board-less) components keep a little air between them. */
+.table-page #components > .zone,
+.table-page #components > .scorecard-wrap,
+.table-page #components > .readout { margin-top: .6rem; flex: 0 0 auto; }
+.table-page #components > .board { margin-top: .6rem; flex: 0 0 auto; }
+
+/* The legend strip: chips naming each seat and its declared symbol.
+   In the board column's flow for board-less tables; overlaid on the
+   canvas (top-left, pointer-transparent) once app.js moves it into a
+   viewport (.on-canvas). */
+.canvas-legend { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: .45rem; }
+.canvas-legend[hidden] { display: none; }
+.canvas-legend.on-canvas {
+  position: absolute;
+  top: 8px; left: 8px;
+  z-index: 6;
+  margin: 0;
+  pointer-events: none;
+}
+.legend-chip {
+  background: rgba(255, 255, 255, .93);
+  border: 1px solid #bbb;
+  border-radius: 999px;
+  padding: .22rem .6rem;
+  font-size: .82rem;
+  font-weight: 600;
+  color: #333;
+}
+.legend-chip.current { background: #fff8e1; border-color: #c9a227; }
+
+/* The floating action cluster: Submit/End turn + the draft controls,
+   parked above the zoom controls in the viewport's bottom-right. */
+.board-actions {
+  position: absolute;
+  right: 8px;
+  bottom: 52px;
+  z-index: 7;
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.board-actions[hidden] { display: none; }
+.board-actions button {
+  box-shadow: 0 2px 10px rgba(60, 50, 20, .25);
+  border-radius: 999px;
+  padding: .45rem .8rem;
+  font-weight: 600;
+}
+.board-actions button.act-primary {
+  background: #20507a;
+  border-color: #20507a;
+  color: #fff;
+}
+.board-actions button.act-primary:hover:not(:disabled) { background: #173d5e; }
+
+/* A counter placed on the board: a tile — label (seat-name rule),
+   the big value, and the same −/+ steppers the panel row carries. */
+.counter-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  text-align: center;
+  background: #fff;
+  border: 2px solid #bbb;
+  border-radius: 10px;
+  padding: 4px;
+  height: 100%;
+}
+.counter-tile-label {
+  font-size: .8rem; text-transform: uppercase; letter-spacing: .05em; color: #666;
+}
+.counter-tile .counter-value { font-size: 1.6rem; line-height: 1.1; color: #222; }
+.counter-tile-btns { display: flex; gap: 6px; }
+.counter-tile-btns button {
+  padding: .1rem .6rem; font-size: 1rem; line-height: 1.3; border-radius: 999px;
+}
+
+/* The chat bar: fixed along the shell's bottom, the latest message
+   as its label; tapping it pops the sheet up on the Chat view, and
+   its Table button pops the sheet up on the Table view. */
+.chat-bar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: stretch;
+  gap: .5rem;
+  padding: .45rem .6rem;
+  background: #fff;
+  border-top: 1px solid #ddd;
+}
+.chat-bar[hidden] { display: none; }
+.chat-bar-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+  border: 0;
+  background: none;
+  padding: .2rem .3rem;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.chat-bar-latest {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: #333;
+}
+.chat-bar-chev { color: #888; }
+.chat-bar-tablebtn { flex: 0 0 auto; border-radius: 999px; font-weight: 600; }
+
+/* The bottom sheet: Table / Chat / Ledger over the canvas. On wide
+   screens it docks as a right-hand drawer instead. */
+.sheet-scrim {
+  position: fixed;
+  inset: 0;
+  background: rgba(30, 25, 10, .35);
+  z-index: 88;
+}
+.sheet-scrim[hidden] { display: none; }
+.sheet {
+  position: fixed;
+  left: 0; right: 0; bottom: 0;
+  max-height: 84vh;
+  max-height: 84dvh;
+  background: #f6f4ef;
+  border-top: 1px solid #ccc;
+  border-radius: 16px 16px 0 0;
+  box-shadow: 0 -10px 34px rgba(0, 0, 0, .28);
+  z-index: 90;
+  display: flex;
+  flex-direction: column;
+}
+.sheet[hidden] { display: none; }
+.sheet-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+  padding: .55rem .7rem;
+  border-bottom: 1px solid #ddd;
+}
+.sheet-tabs { display: flex; gap: .35rem; }
+.sheet-tabs button {
+  padding: .3rem .75rem; border: 1px solid #bbb; border-radius: 999px;
+  background: #fff; color: #444; font-size: .88rem; font-weight: 600; cursor: pointer;
+}
+.sheet-tabs button.active { background: #20507a; border-color: #20507a; color: #fff; }
+.sheet-close { margin-left: auto; border-radius: 999px; padding: .3rem .7rem; }
+.sheet-body { overflow-y: auto; padding: .7rem; min-height: 0; }
+.sheet .side-panel { display: flex; flex-direction: column; gap: 1rem; }
+.sheet .ledger { max-height: none; }
+@media (min-width: 1100px) {
+  .sheet {
+    left: auto;
+    top: 0;
+    width: 430px;
+    max-height: none;
+    border-radius: 0;
+    border-top: 0;
+    border-left: 1px solid #ccc;
+    box-shadow: -10px 0 34px rgba(0, 0, 0, .22);
+  }
+}
+
+/* The join screen's form (web/join.html): stacked fields, one button. */
+.join-form { display: flex; flex-direction: column; gap: .6rem; max-width: 480px; }
+.join-form label { display: flex; flex-direction: column; gap: .3rem; font-weight: 600; }
+.join-form input { padding: .45rem .55rem; border: 1px solid #bbb; border-radius: 6px; font: inherit; }
+.join-form button { align-self: flex-start; font-weight: 600; }

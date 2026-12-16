@@ -292,3 +292,84 @@ export function restoreDraft(json) {
     return null;
   }
 }
+
+// ---------------------------------------------------------------------------
+// The viewer's own SUBMITTED pending turns, folded for display
+// ---------------------------------------------------------------------------
+// Tyler (16 Dec 2026): "Don't do piece ghosting for moves submitted by
+// self, just show final state as though the turn is approved." A
+// submitted turn on a GM table waits for the GM's ruling; the submitter
+// used to see it through the ghost overlay (translucent pieces at their
+// new homes, crossed markers at their origins). Instead, the board
+// folds the viewer's own submitted pending turns over the public state
+// — the very fold approveTurn runs if the GM approves — and renders
+// the result as ordinary solid state: pieces in their post-turn homes,
+// counters and stock at their post-turn values. DISPLAY ONLY: nothing
+// is sent, the pending entry still waits for its ruling, and if the GM
+// rejects it the entry vanishes from the pending list and the board
+// falls back to the public state on its own — nothing of the fold
+// lingers, because the fold is recomputed from the live inputs on
+// every render.
+//
+// The fold mirrors approveTurn's (shared/engine.js): the recorded
+// actions apply to the CURRENT public state in order, and a stored
+// spawn id already taken on the table is remapped to a fresh id for
+// the rest of the batch. Only the viewer's own SUBMITTED entries fold
+// (status 'pending', closed — an open/still-collecting entry, a
+// rejected entry, and everyone else's entries keep the ghost overlay,
+// and the GM's view of a submitted turn is unchanged). An entry whose
+// actions no longer apply cleanly onto the current state (the table
+// moved under it since submission) is left out of the fold — the
+// caller keeps ghosting that one — and one bad entry never blocks the
+// others: each entry folds transactionally or not at all.
+//
+// Returns { summary, foldedIds }: the display summary (the input
+// summary itself when nothing folded) and the ids of the entries that
+// folded, so the caller can exclude exactly those from the ghosts.
+export function foldOwnPendingTurns(summary, pendingEntries, viewer) {
+  const foldedIds = new Set();
+  if (!summary || !viewer) return { summary, foldedIds };
+  const mine = (pendingEntries || []).filter(
+    (p) => p && p.actor === viewer && p.status === 'pending' && !p.open
+  );
+  if (mine.length === 0) return { summary, foldedIds };
+  let state = summaryToState(summary);
+  for (const entry of mine) {
+    const before = structuredClone(state);
+    const spawnRemap = new Map(); // stored spawn id -> id in this fold
+    let ok = true;
+    for (const recorded of entry.actions || []) {
+      const action = structuredClone(recorded);
+      delete action.pendingId;
+      if (
+        action.type === 'piece_spawned' &&
+        action.payload &&
+        action.payload.pieceId &&
+        state.pieces[action.payload.pieceId]
+      ) {
+        // The stored id is taken on the current table — fold the spawn
+        // without it so the fold assigns a fresh id, and remap this
+        // batch's own references to it (approveTurn does the same).
+        const storedId = action.payload.pieceId;
+        delete action.payload.pieceId;
+        const res = applyEvent(state, action);
+        if (!res.ok) { ok = false; break; }
+        spawnRemap.set(storedId, action.payload.pieceId);
+        continue;
+      }
+      if (
+        (action.type === 'piece_moved' || action.type === 'piece_removed') &&
+        action.payload &&
+        spawnRemap.has(action.payload.pieceId)
+      ) {
+        action.payload.pieceId = spawnRemap.get(action.payload.pieceId);
+      }
+      const res = applyEvent(state, action);
+      if (!res.ok) { ok = false; break; }
+    }
+    if (ok) foldedIds.add(entry.id);
+    else state = before;
+  }
+  if (foldedIds.size === 0) return { summary, foldedIds };
+  return { summary: summaryWithState(summary, state), foldedIds };
+}

@@ -31,6 +31,7 @@ import {
   draftSubmission,
   serializeDraft,
   restoreDraft,
+  foldOwnPendingTurns,
 } from './optimistic.js';
 import {
   FAST_POLL_MS,
@@ -67,6 +68,12 @@ import {
   gmInfoText,
   pendingEntryEl,
   ledgerEntryEl,
+  filterLedgerEntries,
+  isChatEntry,
+  legendItems,
+  turnPillText,
+  loadLedgerView,
+  saveLedgerView,
   isDieData,
   dieFaceLabel,
 } from './render.js';
@@ -102,6 +109,13 @@ let sendChain = Promise.resolve();
 let draft = null;
 let draftLoaded = false;
 let draftViewCache = null; // the draft's folded engine state, per render cycle
+// My own SUBMITTED pending turn(s) folded over the public state for
+// display (Tyler, 16 Dec 2026 — see foldOwnPendingTurns): the cache is
+// keyed on the identity of the inputs it folded (the summary object,
+// the pending list, the username), so a fresh poll — which replaces
+// both objects — always re-folds, and a rejection, which drops the
+// entry from the pending list, un-folds the board by itself.
+let ownPendingViewCache = null;
 // Turn playback (web/playback.js): when a poll delivers someone else's
 // NEW completed turn, the board plays its actions back from the
 // entry's prevState instead of snapping. `playback` is the live
@@ -127,6 +141,12 @@ const boardEnv = createBoardEnv();
 // it ever starts expanded.
 const gmAccordion = createAccordion(localStorage);
 
+// The ledger view filter (All / Chat only / Ledger only): the viewer's
+// own choice, persisted like the accordion's (web/render.js). render()
+// applies it to the entries as served; the entries themselves are
+// never altered by it.
+let ledgerView = loadLedgerView(localStorage);
+
 function applyGmAccordion() {
   applyAccordion(gmAccordion, {
     button: $('#gm-toggle'),
@@ -139,13 +159,11 @@ $('#gm-toggle').addEventListener('click', () => {
   applyGmAccordion();
 });
 
-$('#username').value = username;
-
-// Committing a username — the one path, used by the field's change event
-// (typing alone commits nothing until Enter/blur) and by a shared link's
-// ?user= parameter: adopt the name, persist it in localStorage exactly
-// like a manual entry (so it survives reloads), refresh the shareable
-// address-bar link, and re-render.
+// Committing a username — the one path, used by a shared link's
+// ?user= parameter (the name is chosen on the name page, changed via
+// the menu's Change name link): adopt the name, persist it in
+// localStorage exactly like a manual entry (so it survives reloads),
+// refresh the shareable address-bar link, and re-render.
 function commitUsername(name) {
   if (name !== username) {
     // A different name is a different drafter: drop the in-memory draft
@@ -163,13 +181,10 @@ function commitUsername(name) {
   }
   username = name;
   localStorage.setItem('bgs-username', username);
-  $('#username').value = username;
   syncShareUrl();
   maybeLoadDraft();
   render();
 }
-
-$('#username').addEventListener('change', (e) => commitUsername(e.target.value.trim()));
 
 // A shared link can name the reader (?user=<name>, ?as= also accepted):
 // adopt it exactly as if it had been typed and committed in the field.
@@ -186,6 +201,16 @@ if (nameGated) {
   const p = new URLSearchParams();
   if (tableId) p.set('table', tableId);
   location.replace(`/name.html${p.toString() ? `?${p}` : ''}`);
+}
+
+// Joining lives on its own screen now (Tyler, 16 Dec 2026): arriving
+// named but with NO table in the link goes to the join screen rather
+// than showing an empty table page with a join box in its header.
+// (Player links carry the table and skip this entirely; the nameless
+// went to the name gate above, whose destination is this page, which
+// then forwards here.)
+if (!tableId && !nameGated) {
+  location.replace('/join.html');
 }
 
 // The address bar is the shareable link: keep it carrying the table id
@@ -234,16 +259,8 @@ async function act(fn) {
 // Creating a table lives on its own page now (/create.html, linked from
 // the hamburger menu) — the setup picker, GM fields and brief box used
 // to eat this page's header. The creation logic's one home is
-// web/create.js.
-
-$('#join-table').addEventListener('click', () =>
-  act(async () => {
-    const id = $('#join-id').value.trim();
-    if (!id) throw new Error('enter a table id');
-    openTable(id);
-    await poll();
-  })
-);
+// web/create.js. Joining a table lives on its own screen too
+// (/join.html): this page only ever opens the table its link names.
 
 function openTable(id) {
   cancelPlayback(false); // a different table: stop the timers, no snap against the old one
@@ -266,9 +283,8 @@ function openTable(id) {
   draftLoaded = false;
   boardEnv.reset();
   syncShareUrl();
-  $('#table-id-label').textContent = `Table: ${id} — share this id with the other players`;
   $('#table-area').hidden = false;
-  $('#no-table').hidden = true;
+  $('#chat-bar').hidden = false;
   if (pollTimer) clearTimeout(pollTimer);
   pollTimer = null;
   poll().catch((err) => showMessage(err.message)); // poll() reschedules itself
@@ -1189,11 +1205,40 @@ function routeAction(type, payload) {
   return optimisticAction(type, payload);
 }
 
+// My own SUBMITTED pending turn(s), folded over the public state for
+// display (web/optimistic.js foldOwnPendingTurns): while the GM's
+// ruling is outstanding, the board shows my turn as though approved —
+// solid pieces in their post-turn homes, no ghost overlay. Returns
+// { view, foldedIds } — the display summary and the pending entries it
+// folded (render() excludes exactly those from the ghosts) — or null
+// when there is nothing of mine to fold, or when a draft or a playback
+// owns the board (both keep their own rendering, ghosts included).
+function ownPendingView() {
+  if (!summary || !username) return null;
+  if (draft && draft.actions.length > 0) return null;
+  if (playback) return null;
+  if (
+    ownPendingViewCache &&
+    ownPendingViewCache.summary === summary &&
+    ownPendingViewCache.pending === pendingEntries &&
+    ownPendingViewCache.username === username
+  ) {
+    return ownPendingViewCache.result;
+  }
+  const folded = foldOwnPendingTurns(summary, pendingEntries, username);
+  const result =
+    folded.foldedIds.size > 0 ? { view: folded.summary, foldedIds: folded.foldedIds } : null;
+  ownPendingViewCache = { summary, pending: pendingEntries, username, result };
+  return result;
+}
+
 // The summary the board actually renders from: with a draft in progress
 // it is the public summary with the draft's folded state laid over it —
 // the draft's pieces ARE the pieces on this screen, solid and real.
 // Below the draft, a running turn playback renders its folded
-// mid-playback summary instead of the adopted one.
+// mid-playback summary instead of the adopted one. Below that, my own
+// submitted pending turn(s) fold over the public state (ownPendingView)
+// so a turn awaiting the GM's ruling shows as though approved.
 function effectiveSummary() {
   if (draft && draft.actions.length > 0) {
     if (!draftViewCache) draftViewCache = draftState(draft);
@@ -1203,6 +1248,8 @@ function effectiveSummary() {
     const mid = playback.runner.currentSummary();
     if (mid) return mid;
   }
+  const own = ownPendingView();
+  if (own) return own.view;
   return summary;
 }
 
@@ -1297,40 +1344,43 @@ document.addEventListener('keydown', (e) => {
 // act() (which would cancel the very playback the button starts).
 $('#replay-turn').addEventListener('click', () => replayLastTurn());
 
-$('#end-turn').addEventListener('click', () =>
-  act(async () => {
-    if (!username) throw new Error('pick a username first');
-    // On a GM table the button is "Submit turn": it sends the local
-    // draft as one batch (and nothing else — there is no server-side
-    // draft for end-turn to close any more).
-    if (draftMode()) {
-      await submitDraft();
-      return;
-    }
-    await settleOptimistic();
-    // Open table: ending a turn is a social signal, not a gate — anyone
-    // can still move anything afterwards, me included. Record it in the
-    // ledger as an annotation (the generic vocabulary), flagged
-    // signal: 'end_turn' so the other players' pages can toast it; the
-    // ordinary end-turn call below then closes my entry, so the moves
-    // list reads as one finished turn. (The end-turn endpoint alone
-    // could not carry this: it creates no entry of its own — with no
-    // open entry it is a no-op, and with one open it would silently
-    // close it, possibly another player's.) On a GM table this button's
-    // confirmed path is unchanged — for the GM it closes their entry,
-    // and a player's submission is the draft flow above.
-    if (summary && !summary.gmMode) {
-      await sendAction('annotation', {
-        text: `${username} ended their turn`,
-        signal: 'end_turn',
-      });
-    }
-    await api('POST', `/api/tables/${tableId}/end-turn`, {
-      actor: username,
-      idempotencyKey: idemKey(),
+// The End turn / Submit turn flow — one implementation, two buttons:
+// the Table sheet's copy and the floating canvas cluster's copy (the
+// canvas-evolution shell, below) both run exactly this.
+async function endTurnFlow() {
+  if (!username) throw new Error('pick a username first');
+  // On a GM table the button is "Submit turn": it sends the local
+  // draft as one batch (and nothing else — there is no server-side
+  // draft for end-turn to close any more).
+  if (draftMode()) {
+    await submitDraft();
+    return;
+  }
+  await settleOptimistic();
+  // Open table: ending a turn is a social signal, not a gate — anyone
+  // can still move anything afterwards, me included. Record it in the
+  // ledger as an annotation (the generic vocabulary), flagged
+  // signal: 'end_turn' so the other players' pages can toast it; the
+  // ordinary end-turn call below then closes my entry, so the moves
+  // list reads as one finished turn. (The end-turn endpoint alone
+  // could not carry this: it creates no entry of its own — with no
+  // open entry it is a no-op, and with one open it would silently
+  // close it, possibly another player's.) On a GM table this button's
+  // confirmed path is unchanged — for the GM it closes their entry,
+  // and a player's submission is the draft flow above.
+  if (summary && !summary.gmMode) {
+    await sendAction('annotation', {
+      text: `${username} ended their turn`,
+      signal: 'end_turn',
     });
-  })
-);
+  }
+  await api('POST', `/api/tables/${tableId}/end-turn`, {
+    actor: username,
+    idempotencyKey: idemKey(),
+  });
+}
+
+$('#end-turn').addEventListener('click', () => act(endTurnFlow));
 
 // "Pass turn" is UI sugar over two generic operations: set the current_turn
 // marker to the next claimed player, then close my ledger entry.
@@ -1372,6 +1422,52 @@ $('#add-annotation').addEventListener('click', () =>
     $('#annotation-text').value = '';
   })
 );
+
+// --- Chat ----------------------------------------------------------------------
+// A message posts through its own route and lands as a standalone
+// ledger entry at once — it is NOT a movement: it never joins a turn
+// draft, never waits on the GM, and never disturbs an in-progress
+// draft (chat changes no game state, so the optimistic/draft
+// machinery is bypassed entirely). Posting deliberately does not go
+// through act(): chatting must not cancel a playback in progress.
+// Enter in the input sends, like the button.
+async function postChatMessage() {
+  try {
+    showMessage('');
+    if (!username) throw new Error('pick a username first');
+    if (!tableId) throw new Error('open a table first');
+    const text = $('#chat-text').value.trim();
+    if (!text) throw new Error('write the message first');
+    await api('POST', `/api/tables/${tableId}/chat`, {
+      actor: username,
+      text,
+      idempotencyKey: idemKey(),
+    });
+    $('#chat-text').value = '';
+    await poll(); // show the message (and anything else new) at once
+  } catch (err) {
+    showMessage(err.message);
+  }
+}
+
+$('#send-chat').addEventListener('click', postChatMessage);
+$('#chat-text').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    postChatMessage();
+  }
+});
+
+// The ledger view filter: three buttons, one active. Switching is
+// purely local — the stored entries are re-rendered through the
+// filter; nothing is fetched.
+for (const view of ['all', 'chat', 'ledger']) {
+  $(`#ledger-view-${view}`).addEventListener('click', () => {
+    ledgerView = view;
+    saveLedgerView(localStorage, view);
+    render();
+  });
+}
 
 // --- GM controls (GM-run tables) ---------------------------------------------
 // Approve: the pending turn folds into the public state and ledger.
@@ -1431,6 +1527,103 @@ function completeMove(drag, to) {
 // can be measured.
 
 // ---------------------------------------------------------------------------
+// The canvas-evolution shell (Tyler, 16 Dec 2026)
+// ---------------------------------------------------------------------------
+// The table screen is a fixed shell: slim header (hamburger, game
+// name, turn pill), the canvas filling the rest, and a chat bar along
+// the bottom. The old side panel lives in a bottom SHEET that pops up
+// over the canvas (Table / Chat / Ledger tabs); the turn actions
+// float on the canvas itself, grouped with the zoom controls, when
+// the table has a canvas — a table with no board keeps them in the
+// sheet, as before. The legend strip sits on the canvas (overlaid at
+// its top-left) when a board carries it into a viewport, and in the
+// flow of the board column when there is no board.
+//
+// The cluster and legend elements are created ONCE and held by
+// reference: render() rebuilds the components area wholesale, so each
+// render's mount pass moves them into the freshly built viewport —
+// an element held in a variable survives the rebuild that would
+// otherwise sweep it away with the old viewport.
+
+const legendEl = $('#canvas-legend');
+
+const clusterEl = document.createElement('div');
+clusterEl.className = 'board-actions';
+clusterEl.hidden = true;
+const floatEndTurn = document.createElement('button');
+floatEndTurn.type = 'button';
+floatEndTurn.id = 'float-end-turn';
+floatEndTurn.className = 'act-primary';
+floatEndTurn.textContent = 'End turn';
+floatEndTurn.addEventListener('click', () => act(endTurnFlow));
+const floatDraftUndo = document.createElement('button');
+floatDraftUndo.type = 'button';
+floatDraftUndo.id = 'float-draft-undo';
+floatDraftUndo.textContent = '↩';
+floatDraftUndo.title = 'Undo draft step';
+floatDraftUndo.setAttribute('aria-label', 'Undo draft step');
+floatDraftUndo.addEventListener('click', undoDraftAction);
+const floatDraftRedo = document.createElement('button');
+floatDraftRedo.type = 'button';
+floatDraftRedo.id = 'float-draft-redo';
+floatDraftRedo.textContent = '↪';
+floatDraftRedo.title = 'Redo draft step';
+floatDraftRedo.setAttribute('aria-label', 'Redo draft step');
+floatDraftRedo.addEventListener('click', redoDraftAction);
+const floatDiscardDraft = document.createElement('button');
+floatDiscardDraft.type = 'button';
+floatDiscardDraft.id = 'float-discard-draft';
+floatDiscardDraft.textContent = 'Discard';
+floatDiscardDraft.addEventListener('click', discardDraft);
+clusterEl.append(floatDraftUndo, floatDraftRedo, floatDiscardDraft, floatEndTurn);
+
+// --- The bottom sheet ---------------------------------------------------------
+// One sheet, three views. It is page chrome, not board: render()
+// refreshes its contents but never its open/closed state or the
+// chosen view — those are the reader's, kept here.
+
+let sheetOpen = false;
+let sheetView = 'table'; // 'table' | 'chat' | 'ledger'
+
+function applySheet() {
+  $('#sheet').hidden = !sheetOpen;
+  $('#sheet-scrim').hidden = !sheetOpen;
+  $('#sheet-table-view').hidden = sheetView !== 'table';
+  $('#sheet-chat-view').hidden = sheetView !== 'chat';
+  $('#sheet-ledger-view').hidden = sheetView !== 'ledger';
+  for (const view of ['table', 'chat', 'ledger']) {
+    const btn = $(`#sheet-tab-${view}`);
+    if (btn) {
+      btn.classList.toggle('active', view === sheetView);
+      btn.setAttribute('aria-pressed', String(view === sheetView));
+    }
+  }
+}
+
+function openSheet(view) {
+  if (view) sheetView = view;
+  sheetOpen = true;
+  applySheet();
+}
+
+function closeSheet() {
+  sheetOpen = false;
+  applySheet();
+}
+
+for (const view of ['table', 'chat', 'ledger']) {
+  $(`#sheet-tab-${view}`).addEventListener('click', () => openSheet(view));
+}
+$('#sheet-close').addEventListener('click', closeSheet);
+$('#sheet-scrim').addEventListener('click', closeSheet);
+$('#chat-bar-open').addEventListener('click', () => openSheet('chat'));
+$('#chat-bar-table').addEventListener('click', () => openSheet('table'));
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && sheetOpen) closeSheet();
+});
+applySheet();
+
+// ---------------------------------------------------------------------------
 // Rendering
 // ---------------------------------------------------------------------------
 
@@ -1483,6 +1676,13 @@ function piecesAt(componentId, cell) {
 // their own pending entries (plus, for the GM, everyone else's). The
 // element builders themselves live in web/render.js, shared with the
 // component gallery.
+//
+// The exception is the viewer's OWN submitted turn (Tyler, 16 Dec
+// 2026): that folds into the effective summary itself (ownPendingView)
+// and renders as solid final state, so it never reaches the ghosts at
+// all. What still ghosts: open (still-collecting) entries, an own entry
+// whose actions no longer fold cleanly onto the current state, and —
+// for the GM — other players' submitted turns.
 
 // A scorecard cell being edited right now: render() rebuilds the
 // components wholesale, so a poll landing mid-edit would destroy the
@@ -1527,17 +1727,22 @@ function render() {
   const cellEdit = captureCellEdit();
   // The board renders from the EFFECTIVE summary: the public state, or
   // — while I am drafting a turn on a GM table — my local draft folded
-  // over it, its pieces solid and ordinary. Ghosts are computed against
-  // the PUBLIC pieces only: they are the overlay for SUBMITTED pending
-  // turns (mine awaiting the GM, or — as GM — another player's).
+  // over it, its pieces solid and ordinary. A SUBMITTED turn of mine
+  // folds the same way (ownPendingView): it shows as though approved.
+  // Ghosts are computed against the PUBLIC pieces only, and only for
+  // the pending entries the fold did not take: an open entry, one whose
+  // actions no longer fold cleanly, or — as GM — another player's
+  // submitted turn awaiting my ruling.
   const vs = effectiveSummary();
   const components = vs.components;
   const byKind = (kind) => components.filter((c) => c.kind === kind);
 
-  const ghostEntries =
+  const ownFold = ownPendingView();
+  const ghostEntries = (
     draft && draft.actions.length > 0
       ? pendingEntries.filter((p) => !(p.actor === username && p.open))
-      : pendingEntries;
+      : pendingEntries
+  ).filter((p) => !(ownFold && p && ownFold.foldedIds.has(p.id)));
   const ghostView = computeGhosts(summary.pieces, ghostEntries, username);
   const ghostsAt = (componentId, cell) =>
     ghostView.ghosts.filter(
@@ -1551,6 +1756,34 @@ function render() {
   const gl = ghostLegend(ghostView);
   legend.hidden = !gl.show;
   if (gl.show) legend.textContent = gl.text;
+
+  // --- Header: the game's name and the turn pill -------------------------
+  $('#game-title').textContent = summary.setupName || '';
+  // The pill derives from the LIVE pending list, not the summary's
+  // copy: a submission advances the sync watermarks past itself (the
+  // public state provably did not move), so the summary's pending
+  // field can lag one ruling behind pendingEntries, which the
+  // submission path itself refreshes.
+  const pill = turnPillText({ ...summary, pending: pendingEntries }, username);
+  const pillEl = $('#turn-pill');
+  pillEl.hidden = !pill;
+  if (pill) pillEl.textContent = pill;
+
+  // --- Canvas legend strip -------------------------------------------------
+  // One chip per seat when the setup declares seat symbols (render.js
+  // legendItems decides whether the strip earns its place at all).
+  // The chips are rebuilt here; the strip ELEMENT is the held
+  // legendEl, and the mount pass below moves it into the board
+  // viewport (or leaves it in the board column's flow).
+  const chips = legendItems(summary);
+  legendEl.innerHTML = '';
+  legendEl.hidden = chips.length === 0;
+  for (const chip of chips) {
+    const el = document.createElement('span');
+    el.className = 'legend-chip' + (chip.isCurrent ? ' current' : '');
+    el.textContent = chip.symbol ? `${chip.symbol} ${chip.name}` : chip.name;
+    legendEl.appendChild(el);
+  }
 
   // The builders in web/render.js draw everything below; this env wires
   // them to the live table (pick-up state, drop targets, server actions).
@@ -1722,10 +1955,33 @@ function render() {
   }
   // Mount pass: now the viewports are in the document and measurable —
   // fit each board on first sight and wire its zoom/pan gestures.
-  for (const vp of compEl.querySelectorAll('.board-viewport')) {
+  const viewports = [...compEl.querySelectorAll('.board-viewport')];
+  for (const vp of viewports) {
     const board = boards.find((b) => b.id === vp.dataset.boardId);
     const surface = vp.querySelector('.board-surface');
     if (board && surface) boardEnv.mount(vp, surface, board);
+  }
+  // The canvas furniture moves into the (first) viewport: the legend
+  // strip overlays its top-left, the action cluster floats with the
+  // zoom controls at its bottom-right. With no viewport the legend
+  // stays in the board column's flow and the cluster stays hidden —
+  // the sheet's copies of the actions are the home then.
+  const firstViewport = viewports[0] || null;
+  if (firstViewport) {
+    if (!legendEl.hidden) {
+      legendEl.classList.add('on-canvas');
+      firstViewport.appendChild(legendEl);
+    }
+    clusterEl.hidden = false;
+    firstViewport.appendChild(clusterEl);
+  } else {
+    legendEl.classList.remove('on-canvas');
+    const boardColumn = $('#components').parentElement;
+    if (boardColumn && legendEl.parentElement !== boardColumn) {
+      if (typeof boardColumn.prepend === 'function') boardColumn.prepend(legendEl);
+      else boardColumn.appendChild(legendEl);
+    }
+    clusterEl.hidden = true;
   }
   restoreCellEdit(cellEdit);
 
@@ -1753,12 +2009,27 @@ function render() {
   $('#end-turn').disabled =
     (inDraftMode && !(draft && draft.actions.length > 0)) || phaseBlocksSubmit;
   const hasDraft = !!(draft && draft.actions.length > 0);
-  $('#draft-undo').hidden = !inDraftMode;
-  $('#draft-redo').hidden = !inDraftMode;
-  $('#discard-draft').hidden = !inDraftMode;
+  // The floating cluster is the actions' one clear home when the
+  // table has a canvas; the sheet's copies hide then (they stay the
+  // home for board-less tables). The cluster buttons mirror the
+  // sheet copies' state exactly — same label, same disabled rules,
+  // the draft trio shown only while drafting.
+  const clusterActive = boards.length > 0;
+  $('#end-turn').hidden = clusterActive;
+  $('#draft-undo').hidden = clusterActive || !inDraftMode;
+  $('#draft-redo').hidden = clusterActive || !inDraftMode;
+  $('#discard-draft').hidden = clusterActive || !inDraftMode;
   $('#draft-undo').disabled = !hasDraft;
   $('#draft-redo').disabled = !(draft && draft.redoStack.length > 0);
   $('#discard-draft').disabled = !hasDraft;
+  floatEndTurn.textContent = $('#end-turn').textContent;
+  floatEndTurn.disabled = $('#end-turn').disabled;
+  floatDraftUndo.hidden = !inDraftMode;
+  floatDraftRedo.hidden = !inDraftMode;
+  floatDiscardDraft.hidden = !inDraftMode;
+  floatDraftUndo.disabled = !hasDraft;
+  floatDraftRedo.disabled = !(draft && draft.redoStack.length > 0);
+  floatDiscardDraft.disabled = !hasDraft;
   // Replay last turn: available to any viewer whenever a completed
   // turn cycle exists — but never over a local draft.
   $('#replay-turn').disabled = hasDraft || !lastTurnRange();
@@ -1782,7 +2053,13 @@ function render() {
   $('#markers').innerHTML = markerRowsHtml(vs.markers);
 
   // --- Counters -------------------------------------------------------------------
-  const counters = byKind('counter');
+  // A counter the setup places on a board already rendered as a tile
+  // on the canvas (the board pass above); the sheet's counter rows
+  // hold only the counters with no canvas home, so every counter
+  // shows in exactly one place.
+  const counters = byKind('counter').filter(
+    (counter) => !boards.some((b) => placedOnBoard(counter, b))
+  );
   $('#counters-block').hidden = counters.length === 0;
   const countersEl = $('#counters');
   countersEl.innerHTML = '';
@@ -1833,16 +2110,40 @@ function render() {
   }
 
   // --- Ledger (actions grouped under their turn entry) -----------------------------
+  // The view filter buttons show which view is active; the entries
+  // render through the viewer's filter (chat inline by default).
+  for (const view of ['all', 'chat', 'ledger']) {
+    const btn = $(`#ledger-view-${view}`);
+    if (btn) {
+      btn.classList.toggle('active', view === ledgerView);
+      btn.setAttribute('aria-pressed', String(view === ledgerView));
+    }
+  }
   const ledgerEl = $('#ledger');
   ledgerEl.innerHTML = '';
-  for (const entry of entries) {
+  for (const entry of filterLedgerEntries(entries, ledgerView)) {
     ledgerEl.appendChild(ledgerEntryEl(entry));
   }
   ledgerEl.scrollTop = ledgerEl.scrollHeight;
+
+  // --- Chat: the sheet's chat view and the bottom bar's latest line -------
+  const chatEntries = filterLedgerEntries(entries, 'chat');
+  const chatLedgerEl = $('#chat-ledger');
+  chatLedgerEl.innerHTML = '';
+  for (const entry of chatEntries) {
+    chatLedgerEl.appendChild(ledgerEntryEl(entry));
+  }
+  chatLedgerEl.scrollTop = chatLedgerEl.scrollHeight;
+  const lastChat = chatEntries[chatEntries.length - 1];
+  const lastAction = lastChat && lastChat.actions[lastChat.actions.length - 1];
+  $('#chat-bar-latest').textContent = lastAction
+    ? `${lastAction.actor || lastChat.actor}: ${(lastAction.payload && lastAction.payload.text) || lastAction.text || ''}`
+    : 'Chat — tap to open';
 }
 
 // ---------------------------------------------------------------------------
-// Hamburger menu — New game, the gallery, the Games list, the Game lab
+// Hamburger menu — New game, the gallery, the Games list, the Game
+// lab, Join a game, Change name
 // ---------------------------------------------------------------------------
 // Just links now. The list of games used to be fetched and rendered
 // inline here; it outgrew the menu, so it lives on its own page
@@ -1859,6 +2160,16 @@ function closeMenu() {
 
 menuBtn.addEventListener('click', (e) => {
   e.stopPropagation();
+  // Change name goes to the name page in edit mode, carrying the
+  // current table so saving lands back here (username changing lives
+  // in this menu now — the header carries no name field any more).
+  const changeName = $('#menu-change-name');
+  if (changeName) {
+    changeName.setAttribute(
+      'href',
+      `/name.html?edit=1${tableId ? `&table=${encodeURIComponent(tableId)}` : ''}`
+    );
+  }
   menuEl.hidden = !menuEl.hidden;
 });
 document.addEventListener('click', (e) => {

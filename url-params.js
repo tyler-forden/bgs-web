@@ -16,3 +16,22 @@ export function usernameFromSearch(search) {
   const name = raw.trim();
   return name === '' ? null : name;
 }
+
+// The table id a join-screen entry names: a pasted link gives up its
+// ?table= parameter; a bare id passes through (the first t-… token in
+// the text wins, so a link pasted with surrounding words still works);
+// anything else is taken as typed. Empty in, empty out.
+export function tableIdFrom(text) {
+  const raw = String(text || '').trim();
+  if (!raw) return '';
+  try {
+    const url = new URL(raw);
+    const fromQuery = url.searchParams.get('table');
+    if (fromQuery) return fromQuery.trim();
+  } catch {
+    /* not a URL — fall through to the token scan */
+  }
+  const token = raw.match(/t-[A-Za-z0-9_-]+/);
+  if (token) return token[0];
+  return raw;
+}

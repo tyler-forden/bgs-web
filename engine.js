@@ -160,6 +160,22 @@ export const EVENT_TYPES = new Set([
   //                      players and the GM, never the engine.
   'annotation', //      { text } — a free-text ruling/note by a username; this
   //                      is how the AI GM records what movements mean
+  'chat_posted', //     { text } — a chat message at the table, from a seated
+  //                      player or the GM. Chat lives INLINE in the ledger
+  //                      (Tyler, 16 Dec 2026): a message is a standalone
+  //                      closed entry of exactly this one action, appended
+  //                      only by the postChat operation — never part of a
+  //                      turn (appendAction and submitTurnBatch both refuse
+  //                      the type), never a pending turn, and it changes NO
+  //                      game state: the fold is the universal eventCount
+  //                      bump and nothing else, so the long poll wakes on a
+  //                      message exactly as it wakes on a move, while
+  //                      pendingCount/pendingVersion stay untouched. Undo
+  //                      skips chat entries entirely (see undoLastEntry):
+  //                      a message is conversation, not a move, and is
+  //                      never reverted. The GM listens through the same
+  //                      ledger — gmContext carries the latest messages —
+  //                      and answers by posting its own chat entry.
   'seat_claimed', //    { seat, username } — identity bookkeeping only
   'dice_rolled', //     { zone, rollsInto?, rolls: [{ pieceId, face }] } — the
   //                      dice in a zone landed on new faces. The results are
@@ -193,6 +209,10 @@ export const EVENT_TYPES = new Set([
 ]);
 
 const COMPONENT_KINDS = new Set(['board', 'grid', 'zone', 'supply', 'counter', 'scorecard', 'readout', 'frame']);
+
+// The longest chat message the table accepts (postChat enforces it, and
+// applyEvent re-checks it so a recorded message always folds).
+export const CHAT_TEXT_MAX = 500;
 
 // Movement types that physically change the table. On a GM-run table these
 // require the actor to hold a claimed seat (see appendAction and
@@ -1018,6 +1038,26 @@ export function applyEvent(state, event) {
     return { ok: true, text: payload.text };
   }
 
+  // --- chat_posted ---------------------------------------------------------------------
+  // A chat message: conversation at the table, recorded in the ledger
+  // like everything else but changing NO game state — no pieces,
+  // counters, markers or seats move; the fold is the universal
+  // eventCount bump alone, which is exactly what makes a message wake
+  // the long poll (and the directory's activity clock) while leaving
+  // the pending version untouched. The text is the message, capped at
+  // CHAT_TEXT_MAX (postChat trims and enforces the same cap before
+  // appending, so a recorded message always re-folds cleanly).
+  if (type === 'chat_posted') {
+    if (typeof payload.text !== 'string' || !payload.text.trim()) {
+      return fail('chat_posted needs a non-empty "text"');
+    }
+    if (payload.text.length > CHAT_TEXT_MAX) {
+      return fail(`a chat message is at most ${CHAT_TEXT_MAX} characters`);
+    }
+    state.eventCount++;
+    return { ok: true, text: payload.text };
+  }
+
   // --- seat_claimed ---------------------------------------------------------------------
   if (type === 'seat_claimed') {
     const { seat, username } = payload;
@@ -1296,6 +1336,91 @@ function appendLedgerNote(runtime, { actor, text, signal, at }) {
   runtime.state = draft;
   runtime.nextActionSeq++;
   return { ok: true, entrySeq: entry.seq };
+}
+
+// A chat entry: a standalone entry whose actions are all chat_posted.
+// postChat only ever creates entries of exactly this shape; undo and
+// the client's ledger filter both recognise chat by it.
+export function entryIsChat(entry) {
+  return (
+    !!entry &&
+    Array.isArray(entry.actions) &&
+    entry.actions.length > 0 &&
+    entry.actions.every((a) => a.type === 'chat_posted')
+  );
+}
+
+// postChat — a player (or the GM) posts a chat message at the table
+// (API operation, POST /api/tables/:id/chat). Input:
+// { actor, text, idempotencyKey, at? }.
+//
+// The message lands as a STANDALONE closed ledger entry of one
+// chat_posted action — the entry mechanics of a ledger note (the
+// currently open entry is never opened, closed or merged into) — so
+// it sits inline in the history in the order it was said, wakes the
+// long poll through the eventCount bump, and touches nothing else:
+// no game state, no pending entry, no pendingVersion change.
+//
+// Who may post: any named user on an open table (open tables are
+// free-play — anyone may move anything, and talking is lighter than
+// moving); on a GM-run table the poster must hold a seat or be the
+// GM, mirroring who may participate there at all. The text is
+// trimmed, must be non-empty, and is capped at CHAT_TEXT_MAX.
+// Idempotent per idempotencyKey, like every other append: a retried
+// post returns the original entry and never double-posts.
+export function postChat(runtime, input = {}) {
+  const key = input.idempotencyKey || null;
+  if (key && runtime.idem[key] && runtime.idem[key].chatEntrySeq != null) {
+    const entry = runtime.entries[runtime.idem[key].chatEntrySeq];
+    if (entry && entry.actions.length) {
+      return { ok: true, duplicate: true, seq: entry.actions[0].seq, entrySeq: entry.seq };
+    }
+    // The record names an entry that is no longer there (it cannot be
+    // undone, so this is defensive only): fall through and post fresh.
+  }
+  if (!input.actor) return fail('a chat message needs an "actor" (a username)');
+  const actor = input.actor;
+  const cfg = runtime.config || {};
+  if (cfg.gm && actor !== cfg.gmUsername && !holdsSeat(runtime.state, actor)) {
+    return fail(
+      `"${actor}" holds no seat at this table — claim a seat before chatting (the GM may always post)`
+    );
+  }
+  const text = typeof input.text === 'string' ? input.text.trim() : '';
+  if (!text) return fail('a chat message needs a non-empty "text"');
+  if (text.length > CHAT_TEXT_MAX) {
+    return fail(`a chat message is at most ${CHAT_TEXT_MAX} characters`);
+  }
+  const at = input.at || Date.now();
+  const action = {
+    seq: runtime.nextActionSeq,
+    entrySeq: runtime.entries.length,
+    id: key || `evt-${runtime.nextActionSeq}`,
+    key,
+    type: 'chat_posted',
+    actor,
+    payload: { text },
+    at,
+  };
+  const draft = structuredClone(runtime.state);
+  const res = applyEvent(draft, action);
+  if (!res.ok) return { ok: false, error: res.error };
+  action.text = res.text;
+  const entry = {
+    seq: runtime.entries.length,
+    actor,
+    ...openSnapshot(runtime, runtime.entries.length),
+    actions: [action],
+    openedAt: at,
+    closedAt: at,
+    closedBy: actor,
+    open: false,
+  };
+  runtime.entries.push(entry);
+  runtime.state = draft;
+  runtime.nextActionSeq++;
+  if (key) runtime.idem[key] = { chatEntrySeq: entry.seq };
+  return { ok: true, seq: action.seq, entrySeq: entry.seq };
 }
 
 // ---------------------------------------------------------------------------
@@ -1706,6 +1831,13 @@ export function appendAction(runtime, input) {
     // exists to prevent.
     return fail('dice rolls are made with the roll operation (POST /api/tables/:id/roll) — the server generates the results');
   }
+  if (input.type === 'chat_posted') {
+    // Chat is a standalone entry appended by the chat operation alone.
+    // Letting it ride the ordinary append path would fold it into the
+    // actor's open turn entry — a message is not part of a turn, on
+    // any table.
+    return fail('chat is posted with the chat operation (POST /api/tables/:id/chat) — a message is a standalone entry, never part of a turn');
+  }
   if (!input.actor) return fail('an action needs an "actor" (a username)');
   const actor = input.actor;
   const at = input.at || Date.now();
@@ -1927,6 +2059,9 @@ export function submitTurnBatch(runtime, input = {}) {
     }
     if (a.type === 'seat_claimed') {
       return fail('seat claims are table admin, not part of a turn — claim the seat directly');
+    }
+    if (a.type === 'chat_posted') {
+      return fail('chat messages are not part of a turn — post them with the chat operation (POST /api/tables/:id/chat), where they land as their own entry at once');
     }
     if (a.type === 'dice_rolled') {
       const payload = a.payload || {};
@@ -2298,6 +2433,32 @@ export function rejectTurn(runtime, input = {}) {
 // players' turns wait at once, and the GM rules them together (see
 // gmRule's verdicts list). `awaiting` is the phase shape
 // (awaitingStatus): null when no phase is active.
+// The table's chat, summarised for a GM read: the action seq of the
+// newest message (null when nobody has spoken) and the last few
+// messages themselves, oldest first. A ruling agent compares
+// latestSeq against the newest message it has already seen to tell
+// "a question is waiting" apart from "nothing happened" — a message
+// can be what woke it (chat advances eventCount, so the long poll
+// fires on it) with no turn pending at all.
+function chatSummary(runtime) {
+  let latestSeq = null;
+  const recent = [];
+  for (const e of runtime.entries) {
+    for (const a of e.actions) {
+      if (a.type !== 'chat_posted') continue;
+      latestSeq = a.seq;
+      recent.push({
+        seq: a.seq,
+        entrySeq: e.seq,
+        actor: a.actor,
+        text: a.payload ? a.payload.text : a.text,
+        at: a.at,
+      });
+    }
+  }
+  return { latestSeq, recent: recent.slice(-5) };
+}
+
 export function gmContext(runtime, asUser = null) {
   const submitted = (runtime.pending || []).filter(
     (p) => p.status === 'pending' && !p.open
@@ -2314,6 +2475,10 @@ export function gmContext(runtime, asUser = null) {
     // plan whose baseEventCount is not the table's CURRENT eventCount.
     baseEventCount: runtime.state.eventCount,
     pendingVersion: runtime.pendingVersion,
+    // Recent table chat (see chatSummary): the GM listens here, and
+    // answers a rules question by posting its own chat message
+    // (postChat as the GM user).
+    chat: chatSummary(runtime),
   };
 }
 
@@ -2726,9 +2891,23 @@ export function undoLastEntry(runtime, input = {}) {
       );
     }
   }
-  const target = runtime.openEntry || runtime.entries[runtime.entries.length - 1];
-  if (!target) return fail('nothing to undo — the ledger is empty');
-  if (target.actor === 'setup' && runtime.entries.length === 1) {
+  // The target is the last GAME entry — the open entry when one is
+  // open, otherwise the newest closed entry that is not a chat entry.
+  // Chat is never the target and never blocks undo: a message is
+  // conversation, not a move, so undo steps over any chat entries
+  // sitting on top of the last move and reverts that move, leaving
+  // the messages in the ledger where they were said.
+  let target = runtime.openEntry || null;
+  if (!target) {
+    for (let i = runtime.entries.length - 1; i >= 0; i--) {
+      if (!entryIsChat(runtime.entries[i])) {
+        target = runtime.entries[i];
+        break;
+      }
+    }
+  }
+  if (!target) return fail('nothing to undo — the ledger holds nothing but chat');
+  if (target === runtime.entries[0]) {
     return fail('the table setup cannot be undone');
   }
   // If the entry being reverted contains a roll, capture the trace
@@ -2757,9 +2936,31 @@ export function undoLastEntry(runtime, input = {}) {
   // The state the undone entry opened from, derived BEFORE the splice
   // (a non-checkpoint entry stores no snapshot of its own — stateAtEntry
   // rebuilds it from the nearest checkpoint).
-  const restored = stateAtEntry(runtime, runtime.entries.indexOf(target));
-  runtime.entries.splice(runtime.entries.indexOf(target), 1);
+  const targetIndex = runtime.entries.indexOf(target);
+  const restored = stateAtEntry(runtime, targetIndex);
+  // Chat entries trailing the target survive the undo (chat is never
+  // undone). `restored` is the state the target opened from — it
+  // predates those messages — and each chat fold is only the
+  // eventCount bump, so the trailing messages' folds are re-applied
+  // here to keep state == the fold of the surviving entries exactly.
+  const trailingChat = runtime.entries.slice(targetIndex + 1).filter(entryIsChat);
+  runtime.entries.splice(targetIndex, 1);
   runtime.state = restored;
+  for (const e of trailingChat) {
+    for (const a of e.actions) applyEvent(runtime.state, structuredClone(a));
+  }
+  // An entry's seq IS its index in the ledger (redactEntry rebuilds a
+  // non-checkpoint entry's before-state by it, and the history numbers
+  // turns by it), so the survivors past the splice point renumber to
+  // their new positions, their actions' entrySeq following. (Undoing
+  // the last entry — the common case — renumbers nothing.)
+  for (let i = targetIndex; i < runtime.entries.length; i++) {
+    const e = runtime.entries[i];
+    if (e.seq !== i) {
+      e.seq = i;
+      for (const a of e.actions) a.entrySeq = i;
+    }
+  }
   runtime.openEntry = null;
   runtime.nextActionSeq = runtime.entries.reduce((n, e) => n + e.actions.length, 0);
   // Rebuild the idempotency map from the surviving actions (end_turn records
@@ -2833,6 +3034,23 @@ export function foldLog(setup, tableId, entries) {
   };
   for (const entry of entries) {
     for (const action of entry.actions) {
+      if (action.type === 'chat_posted') {
+        // Chat rebuilds through the chat operation, exactly like a
+        // roll rebuilds through the roll operation: appendAction
+        // refuses the type (a message is never part of a turn), and
+        // postChat reproduces the standalone entry the message was
+        // recorded as, entry boundary intact.
+        const cr = postChat(runtime, {
+          actor: action.actor,
+          text: action.payload && action.payload.text,
+          idempotencyKey: action.key,
+          at: action.at,
+        });
+        if (!cr.ok) {
+          throw new Error(`fold failed at action ${action.seq}: ${cr.error}`);
+        }
+        continue;
+      }
       if (action.type === 'dice_rolled') {
         // A roll was a standalone entry with server-generated results;
         // appendAction refuses the type (by design — clients must

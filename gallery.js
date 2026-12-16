@@ -36,6 +36,7 @@ import {
   seatRowEl,
   markerRowsHtml,
   counterRowEl,
+  counterTileEl,
   readoutEl,
   gmInfoText,
   pendingEntryEl,
@@ -52,11 +53,11 @@ const $ = (sel) => document.querySelector(sel);
 const board = { kind: 'grid', id: 'board', label: 'Board', rows: 3, cols: 3 };
 const field = { kind: 'zone', id: 'field', label: 'Field' };
 const crossSupply = {
-  kind: 'supply', id: 'x-supply', label: 'Crosses supply', count: 5, remaining: 3,
+  kind: 'supply', id: 'x-supply', label: 'Crosses supply', count: 5, remaining: 3, seat: 'X',
   piece: { kind: 'cross', label: '✕' },
 };
 const noughtSupply = {
-  kind: 'supply', id: 'o-supply', label: 'Noughts supply', count: 5, remaining: 4,
+  kind: 'supply', id: 'o-supply', label: 'Noughts supply', count: 5, remaining: 4, seat: 'O',
   piece: { kind: 'nought', label: '○' },
 };
 const emptySupply = { ...crossSupply, remaining: 0 };
@@ -764,6 +765,15 @@ section('components', 'Annotation — a note in the ledger', 'A written note rec
   }));
 });
 
+section('components', 'Chat — a message in the ledger', 'Table chat lives inline in the history: a message is its own entry, rendered as a chat block with the speaker named — conversation, not a move. On the table page the ledger view can also be filtered to chat only, or to game entries only.', (sec) => {
+  sec.appendChild(ledgerPanel({
+    seq: 4, actor: 'Janelle', open: false, admin: false,
+    actions: [
+      { seq: 9, type: 'chat_posted', actor: 'Janelle', payload: { text: 'Can I take two of the same gem colour?' }, text: 'Can I take two of the same gem colour?' },
+    ],
+  }));
+});
+
 section('components', 'Ledger entry — table admin', 'Housekeeping entries, like claiming a seat, sit in the history apart from turns.', (sec) => {
   sec.appendChild(ledgerPanel({
     seq: 0, actor: 'Tyler', open: false, admin: true,
@@ -795,7 +805,7 @@ const canvasPieces = {
   c1: { ...devCard, location: { component: 'g-slot', x: 0.28, y: 0.1 } },
 };
 
-section('components', 'Board canvas — components placed on a board', 'A board surface with drop zones across it: zones and supplies sit in the slots the setup declared (their `at`), inside a viewport you can zoom and pan. Card zones frame themselves tight around their cards — the nobles zone and the face-up slot below are exactly as big as the tiles in them, not as big as their slots. The counters never come onto the board — they stay in the side panel.', (sec) => {
+section('components', 'Board canvas — components placed on a board', 'A board surface with drop zones across it: zones and supplies sit in the slots the setup declared (their `at`), inside a viewport you can zoom and pan. Card zones frame themselves tight around their cards — the nobles zone and the face-up slot below are exactly as big as the tiles in them, not as big as their slots. A counter the setup places on the board renders as a tile in its slot (the Splendor tab\'s prestige tiles are exactly that); a counter with no placement stays in the side panel.', (sec) => {
   sec.appendChild(boardEl(canvasBoard, canvasComps, makeView(canvasPieces, [], 'Tyler')));
 });
 
@@ -1016,7 +1026,7 @@ function spNoble(id, n, costSpec, component, x) {
 // and every pool declares its gem's colour and its friendly display
 // name on the component itself, as every bought-cards zone declares
 // its colour (the reserved and nobles zones declare no colour).
-function spComponents(bank, decks, nobleDeckLeft, pools) {
+function spComponents(bank, decks, nobleDeckLeft, pools, prestige) {
   const comps = [spBoardComp];
   // Player areas, as in the config: every band component sits 0.2
   // units inside its frame on every side — nothing touches the border
@@ -1140,17 +1150,26 @@ function spComponents(bank, decks, nobleDeckLeft, pools) {
       });
     });
   }
+  // The prestige counters, placed on the board as tiles in the empty
+  // strip right of the nobles row — P1's left, P2's right — exactly
+  // as setups/splendor.json declares them (the anti-drift pin in the
+  // test suite holds these placements to the config's).
+  const prestigeAt = {
+    1: { x: 8.45, y: 9.2, w: 4.9, h: 2.6 }, 2: { x: 13.55, y: 9.2, w: 4.9, h: 2.6 },
+  };
+  for (const p of [1, 2]) {
+    comps.push({
+      kind: 'counter', id: `p${p}-prestige`, label: `P${p} Prestige`, seat: `P${p}`,
+      value: (prestige && prestige[p - 1]) || 0, at: prestigeAt[p],
+    });
+  }
   return comps;
 }
 
 function spStateSection(name, note, { bank, decks, nobleDeckLeft, pieces, prestige, pools }) {
   section('splendor', name, note, (sec) => {
-    sec.appendChild(boardEl(spBoardComp, spComponents(bank, decks, nobleDeckLeft, pools),
+    sec.appendChild(boardEl(spBoardComp, spComponents(bank, decks, nobleDeckLeft, pools, prestige),
       makeView(pieces, [], 'Tyler', SP_SEATS)));
-    const p = panel('Counters');
-    p.appendChild(counterRowEl({ kind: 'counter', id: 'p1-prestige', label: 'P1 Prestige', seat: 'P1', value: prestige[0] }, undefined, SP_SEATS));
-    p.appendChild(counterRowEl({ kind: 'counter', id: 'p2-prestige', label: 'P2 Prestige', seat: 'P2', value: prestige[1] }, undefined, SP_SEATS));
-    sec.appendChild(p);
   });
 }
 
@@ -1178,7 +1197,7 @@ function spStateSection(name, note, { bank, decks, nobleDeckLeft, pieces, presti
   pieces.fn1 = spNoble('fn1', 1, [['emerald', 4], ['ruby', 4]], 'nobles', 0.02);
   pieces.fn2 = spNoble('fn2', 2, [['sapphire', 4], ['diamond', 4]], 'nobles', 0.35);
   pieces.fn3 = spNoble('fn3', 3, [['onyx', 3], ['ruby', 3], ['emerald', 3]], 'nobles', 0.68);
-  spStateSection('Fresh deal', 'The player areas as the setup deals them: the pools are the height their content needs, every band component sits inside its frame with a clean margin (nothing touches the border), and each frame carries its player\'s name on its top border: Janelle above, Tyler below. A new two-player game as the setup deals it: twelve face-up cards across the three tiers, three nobles, the bank full (four of each colour, five gold), and every player pool empty. Note the pools: they are supplies, like the bank\'s — a player\'s holdings are the counts in their six pools — and empty or not, each is shaded and outlined in its gem\'s colour, so its colour reads at a glance. Each pool goes by its friendly name — "Diamonds", "Rubies", "Gold" — with its stock shown as a bold count beside the gem, or "Empty"; the bought-card zones are shaded in their colour too, so an empty column still says which colour belongs there. At the band\'s left, behind its divider, stand two columns: the gold column — the gold pool at its top, where it has always sat, with the player\'s nobles zone beneath it, where each noble they win will cascade downward, overlapping, its score showing on its top strip — and the reserved column: the one titled zone on the table, "Reserved" written on the zone itself, spanning the band\'s full height, its reserved cards stacked one below another at full size — no overlap, each wholly visible. Note the card faces too: each is washed with a light tint of the colour it declares — the same colour as its border — so the bonus reads at a glance.',
+  spStateSection('Fresh deal', 'The player areas as the setup deals them: the pools are the height their content needs, every band component sits inside its frame with a clean margin (nothing touches the border), and each frame carries its player\'s name on its top border: Janelle above, Tyler below. A new two-player game as the setup deals it: twelve face-up cards across the three tiers, three nobles, the bank full (four of each colour, five gold), and every player pool empty. The prestige counters ride on the board as tiles in the strip beside the nobles row — P1\'s left, P2\'s right, each named for its player. Note the pools: they are supplies, like the bank\'s — a player\'s holdings are the counts in their six pools — and empty or not, each is shaded and outlined in its gem\'s colour, so its colour reads at a glance. Each pool goes by its friendly name — "Diamonds", "Rubies", "Gold" — with its stock shown as a bold count beside the gem, or "Empty"; the bought-card zones are shaded in their colour too, so an empty column still says which colour belongs there. At the band\'s left, behind its divider, stand two columns: the gold column — the gold pool at its top, where it has always sat, with the player\'s nobles zone beneath it, where each noble they win will cascade downward, overlapping, its score showing on its top strip — and the reserved column: the one titled zone on the table, "Reserved" written on the zone itself, spanning the band\'s full height, its reserved cards stacked one below another at full size — no overlap, each wholly visible. Note the card faces too: each is washed with a light tint of the colour it declares — the same colour as its border — so the bonus reads at a glance.',
     { bank: { emerald: 4, sapphire: 4, ruby: 4, diamond: 4, onyx: 4, gold: 5 },
       decks: { 1: 36, 2: 26, 3: 16 }, nobleDeckLeft: 7, pieces, prestige: [0, 0],
       pools: { 1: {}, 2: {} } });
@@ -1786,7 +1805,7 @@ storySection('Stories — Board (canvas)', 'A board is the surface other compone
 });
 
 // --- Counter ----------------------------------------------------------------
-storySection('Stories — Counter', 'A counter is a number in the side panel: label, − button, value, + button. It may declare a seat — then its label takes the seat-name rule: the claiming player\'s name in place of the seat\'s, exactly like the prestige counters on a real Splendor table.', (sec) => {
+storySection('Stories — Counter', 'A counter is a number: label, − button, value, + button. In the side panel it renders as a row; placed on a board (a declared `at`), it renders as a tile in its slot — the same counter in its other home, exactly like the prestige counters on a real Splendor table. It may declare a seat — then its label takes the seat-name rule: the claiming player\'s name in place of the seat\'s.', (sec) => {
   story(sec, 'Plain counter', (w) => {
     const p = panel('Counters');
     p.appendChild(counterRowEl(goldCounter));
@@ -1811,6 +1830,15 @@ storySection('Stories — Counter', 'A counter is a number in the side panel: la
     p.appendChild(counterRowEl({ kind: 'counter', id: 'pg-c3', label: 'Tricks', value: 0 }));
     p.appendChild(counterRowEl({ kind: 'counter', id: 'pg-c4', label: 'Score', value: 97 }));
     w.appendChild(p);
+  });
+  story(sec, 'Placed on a board — the tile form', (w) => {
+    const tileBoard = { kind: 'board', id: 'canvas-counter', label: 'Canvas', width: 10, height: 3 };
+    const tile = {
+      kind: 'counter', id: 'pg-c5', label: 'P1 Prestige', seat: 'P1', value: 7,
+      at: { x: 0, y: 0, w: 4.5, h: 2.6 },
+    };
+    w.appendChild(boardEl(tileBoard, [tileBoard, tile],
+      makeView({}, [], 'Tyler', PG_SEATS)));
   });
   playground(sec, [
     { key: 'seat', label: 'seat', options: [['', '— none'], ['P1', 'P1']] },

@@ -8,10 +8,13 @@
 // page's ?table= (carried over from the link they arrived on), with
 // the name in the canonical ?table=…&user=… form, or the home page.
 // A name already saved means this page has nothing to ask — it
-// forwards straight on.
+// forwards straight on — UNLESS the visitor came to CHANGE it: the
+// table page's menu links here with ?edit=1, which shows the form
+// (prefilled with the saved name) instead of forwarding.
 
 const params = new URLSearchParams(location.search);
 const tableId = params.get('table') || null;
+const editing = params.has('edit');
 
 function destination(name) {
   if (!tableId) return '/';
@@ -21,10 +24,11 @@ function destination(name) {
 }
 
 const saved = (localStorage.getItem('bgs-username') || '').trim();
-if (saved) {
+if (saved && !editing) {
   location.replace(destination(saved));
 } else {
   const input = document.querySelector('#name-input');
+  if (saved) input.value = saved;
   input.focus();
   document.querySelector('#name-form').addEventListener('submit', (e) => {
     e.preventDefault();
