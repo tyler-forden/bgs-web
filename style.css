@@ -78,6 +78,27 @@ button:disabled { opacity: .45; cursor: default; }
 .hint { color: #666; font-size: .85rem; }
 .message { color: #b3261e; min-height: 1.2em; font-size: .9rem; }
 
+/* Game lab page (/lab.html): the registry, read-only — Tyler's designs
+   and the reference games with stage chips and four-part summaries. */
+.lab-page { display: block; max-width: 820px; }
+.lab-page .panel-block { margin-bottom: 1rem; }
+.lab-game { padding: .6rem 0; border-top: 1px solid #ddd; }
+.lab-game:first-child { border-top: 0; padding-top: 0; }
+.lab-game-head { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; }
+.lab-game-name { font-weight: 700; font-size: 1.05rem; }
+.lab-stage {
+  font-size: .72rem; font-weight: 700; text-transform: uppercase;
+  letter-spacing: .05em; background: #222; color: #fff;
+  border-radius: 999px; padding: .18rem .55rem;
+}
+.lab-pitch { margin: .3rem 0 .45rem; }
+.lab-parts { margin: 0 0 .35rem; }
+.lab-parts div { display: flex; gap: .5rem; font-size: .9rem; margin: .12rem 0; }
+.lab-parts dt { font-weight: 600; flex: 0 0 4.8rem; color: #444; }
+.lab-parts dd { margin: 0; }
+.lab-meta { color: #666; font-size: .85rem; margin: .15rem 0 0; }
+.lab-empty { color: #666; margin: 0; }
+
 /* End-turn toasts (open tables): a transient, non-blocking heads-up when
    another player signals they are done ("Tyler ended their turn").
    Fixed top-right, stacked, pointer-transparent — it never takes focus
@@ -220,12 +241,12 @@ main { display: flex; gap: 1.5rem; align-items: flex-start; flex-wrap: wrap; }
 .accordion-chevron { font-size: .8em; transition: transform .15s ease; }
 .accordion-toggle.open .accordion-chevron { transform: rotate(90deg); }
 #gm-body { margin-top: .5rem; }
-.component-title { font-weight: 600; font-size: .95rem; color: #444; margin: .7rem 0 .25rem; }
+.component-title { font-weight: 600; font-size: .95rem; color: #444; margin: .5rem 0 .25rem; }
 
 /* Board (grid component) */
 .board {
   display: grid;
-  gap: 8px;
+  gap: 6px;
   max-width: 340px;
 }
 .cell {
@@ -249,7 +270,28 @@ main { display: flex; gap: 1.5rem; align-items: flex-start; flex-wrap: wrap; }
   border: 2px dashed #aaa;
   border-radius: 10px;
 }
+/* Pool colour (render.js poolColorOf): a supply or zone that declares
+   a colour shades itself with a light tint of it and outlines itself
+   in the full colour — the pool reads as its colour even while empty.
+   These rules sit BEFORE the drop-target rules below on purpose: at
+   equal specificity the later rule wins, and the green drop highlight
+   must still take over while a piece is being dragged onto the pool. */
+.supply.pool-tinted, .zone.pool-tinted {
+  border-color: var(--pool-color);
+  background: var(--pool-tint);
+}
 .zone.drop-target { border-color: #2e7d32; background: #e8f5e9; }
+/* In-zone title (a zone declaring `title: '<text>'`): the text sits ON
+   the zone, inside its border at the top — no header row. The layout
+   branches reserve the strip's height for it; the flow grid starts
+   below it. Pointer-transparent: it is a label, never a tap target. */
+.zone-inlabel {
+  position: absolute; top: 3px; left: 7px; z-index: 5;
+  font-size: .78rem; font-weight: 700; letter-spacing: .04em; color: #555;
+  background: rgba(255, 255, 255, .85); padding: 0 .35rem; border-radius: 6px;
+  pointer-events: none;
+}
+.zone.has-inlabel .zone-grid { top: 20px; }
 .zone .piece { position: absolute; }
 /* A face-up playing card in a zone must keep that absolute placement:
    `.piece.playing-card { position: relative }` (the card-face corner
@@ -277,8 +319,8 @@ main { display: flex; gap: 1.5rem; align-items: flex-start; flex-wrap: wrap; }
   flex-wrap: wrap;
   align-content: flex-start;
   align-items: flex-start;
-  gap: 5px;
-  padding: 5px;
+  gap: 4px;
+  padding: 4px;
   pointer-events: none;
 }
 .zone .zone-grid .piece { position: static; pointer-events: auto; }
@@ -295,12 +337,61 @@ main { display: flex; gap: 1.5rem; align-items: flex-start; flex-wrap: wrap; }
    classes against its three.) */
 .zone .zone-grid .piece.playing-card { position: relative; }
 
+/* Stacked playing-card fan (render.js adds .zone-cardfan + a .card-fan
+   container when a stacked zone's flowing pieces are all playing
+   cards): the cards overlap in wrapping rows — each card takes a
+   34px step of its row — instead of the full-size grid, and the
+   frame's height follows its rows (the fixed 220px frame is what let
+   grid rows spill over the next zone's title; in flow, a label can
+   never sit across cards). The container reserves the last card's
+   overhang on the right (card width − step + padding), so the final
+   card of a row still paints in full inside the frame. Like the
+   grid, the container is pointer-transparent except on the pieces
+   themselves; each card's exposed strip is its tap/drag surface,
+   exactly as in the on-board tight fan. The position pair mirrors
+   the grid's: flowing pieces are static, playing cards relative (the
+   corner anchor), at the same winning specificities. */
+.zone.zone-cardfan { height: auto; }
+.card-fan {
+  display: flex;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  align-items: flex-start;
+  gap: 6px 0;
+  padding: 5px;
+  padding-right: 58px;
+  pointer-events: none;
+}
+.card-fan .piece { margin-right: -52px; pointer-events: auto; }
+.card-fan .piece.ghost { pointer-events: none; }
+.zone .card-fan .piece { position: static; }
+.zone .card-fan .piece.playing-card { position: relative; }
+
+/* On phones the fanned cards shrink as well as overlap (Tyler: "the
+   cards are too big on mobile") — 62×84 with the corner/centre type
+   scaled to fit, and a tighter 28px step. Only fan zones: cards
+   anywhere else (the board's tight fan included) keep their size. */
+@media (max-width: 640px) {
+  .card-fan { padding-right: 40px; }
+  .card-fan .piece { margin-right: -34px; }
+  .zone-cardfan .piece.card {
+    width: 62px; height: 84px;
+    border-radius: 8px;
+    padding: 4px 5px;
+  }
+  .zone-cardfan .pc-rank { font-size: .62rem; }
+  .zone-cardfan .pc-suit { font-size: .58rem; }
+  .zone-cardfan .pc-centre { font-size: 1.5rem; }
+  .zone-cardfan .pc-corner.tl { top: 3px; left: 4px; }
+  .zone-cardfan .pc-corner.br { bottom: 3px; right: 4px; }
+}
+
 /* Supplies + pieces */
 .supply {
   display: flex;
   align-items: center;
   gap: .5rem;
-  margin-top: .6rem;
+  margin-top: .45rem;
   padding: .4rem .5rem;
   background: #fff;
   border: 1px dashed #aaa;
@@ -309,6 +400,12 @@ main { display: flex; gap: 1.5rem; align-items: flex-start; flex-wrap: wrap; }
 }
 .supply.drop-target { border-color: #2e7d32; background: #e8f5e9; }
 .supply .supply-label { font-size: .93rem; font-weight: 600; color: #444; min-width: 7.5rem; }
+/* The stock presentation (render.js supplyRowEl): the count rides with
+   the template piece as one inline group — a bold "Nx" beside the
+   entity's image, or a bold "Empty" at zero — next to (in a board
+   slot, under) the supply's display name. */
+.supply .supply-stock { display: inline-flex; align-items: center; gap: .35rem; }
+.supply .supply-count { font-weight: 700; color: #333; white-space: nowrap; }
 .piece {
   width: 48px; height: 48px;
   border-radius: 50%;
@@ -474,7 +571,47 @@ main { display: flex; gap: 1.5rem; align-items: flex-start; flex-wrap: wrap; }
 }
 .board-controls button { padding: .15rem .55rem; font-size: .95rem; line-height: 1.25; }
 .board-zoom-level { font-size: .85rem; color: #444; min-width: 2.6rem; text-align: center; }
-.board-slot { position: absolute; padding: 3px; }
+/* Marker readout tiles: the declared label over the bound marker's
+   current value, centred in the tile. */
+.readout {
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 2px; text-align: center; background: #fff; border: 2px solid #bbb;
+  border-radius: 8px; padding: 4px;
+}
+.readout-label { font-size: .78rem; text-transform: uppercase; letter-spacing: .06em; color: var(--muted, #666); }
+.readout-value { font-size: 1.05rem; color: var(--ink, #222); }
+.board-slot { position: absolute; padding: 2px; }
+/* A frame's slot is pointer-transparent end to end: the outline is
+   drawn (behind the slots it surrounds — render.js emits frames
+   first), but no tap, drag or drop ever lands on it, so play across
+   the framed area is exactly as if the frame weren't there. */
+.board-slot-frame { pointer-events: none; }
+.board-frame {
+  border: 2px solid #9a958a;
+  border-radius: 12px;
+  box-sizing: border-box;
+  pointer-events: none;
+  position: relative;
+}
+/* A seat-declaring frame's one title: the seat's identity (the
+   claiming player's name, else the seat label), sitting ON the top
+   border like a fieldset legend — the surface colour behind the text
+   knocks the border line out beneath it. The only text a frame ever
+   carries; pointer-transparent like the frame itself. */
+.board-frame-title {
+  position: absolute;
+  left: 12px;
+  top: 0;
+  transform: translateY(-50%);
+  background: #f3eddc;
+  padding: 0 .45em;
+  font-size: .88rem;
+  font-weight: 600;
+  color: #444;
+  border-radius: 4px;
+  white-space: nowrap;
+  pointer-events: none;
+}
 .board-slot > * { height: 100%; }
 .board-slot > div { display: flex; flex-direction: column; }
 .board-slot .component-title { margin: 0 0 2px; font-size: .86rem; color: #444; }
@@ -484,6 +621,10 @@ main { display: flex; gap: 1.5rem; align-items: flex-start; flex-wrap: wrap; }
    stretch to fill the slot like a free zone does. Overflow clips at the
    declared maximum when a fan is squeezed to its narrowest step. */
 .board-slot .zone.zone-tight { flex: none; overflow: hidden; }
+/* Vertical fan zones (render.js, declared `fan: 'vertical'`) are tight
+   zones too: render.js sizes the frame one card wide and as tall as the
+   downward cascade needs, and the pieces' inline top offsets do the
+   cascading — no extra geometry here. */
 .board-slot .board { max-width: none; flex: 1; grid-auto-rows: 1fr; }
 .board-slot .cell { aspect-ratio: auto; min-height: 0; }
 .board-slot .supply {
@@ -559,6 +700,7 @@ main { display: flex; gap: 1.5rem; align-items: flex-start; flex-wrap: wrap; }
 .entry:first-child { border-top: none; }
 .entry.open { background: #fffde7; border-radius: 6px; padding-left: .4rem; padding-right: .4rem; }
 .entry-head { font-weight: 600; font-size: .88rem; color: #444; margin-bottom: .2rem; }
+.entry-time { font-weight: 400; font-size: .82rem; color: #999; }
 .log { list-style: none; margin: 0; padding: 0; font-size: .88rem; }
 .log li { padding: .2rem 0; border-bottom: 1px solid #f5f5f5; }
 .log li.annotation { font-style: italic; color: #4a148c; }

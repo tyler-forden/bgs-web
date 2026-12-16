@@ -20,6 +20,7 @@
 // behave here exactly as they do on a live table.
 
 import { computeGhosts } from './ghost.js';
+import { createBoardEnv } from './boardenv.js';
 import { createRuntime, appendAction, summarize, rollDiceInZone } from './engine.js';
 import {
   pieceEl,
@@ -35,6 +36,7 @@ import {
   seatRowEl,
   markerRowsHtml,
   counterRowEl,
+  readoutEl,
   gmInfoText,
   pendingEntryEl,
   ledgerEntryEl,
@@ -147,6 +149,53 @@ const gmSummary = {
 };
 
 // ---------------------------------------------------------------------------
+// The board environment — the SAME shared module the live table
+// renders through (web/boardenv.js): fit-to-view on mount, wheel
+// zoom, background pan, pinch, working zoom controls. The gallery
+// used to pass no env at all, so its boards rendered at scale 1 with
+// dead controls and their lower halves unreachable — a preview that
+// did not behave like the table it previews. Every board below is
+// built through boardEl(), which registers the board and renders it
+// with this env; mountBoards() then mounts every viewport (and runs
+// again on each tab switch, when a hidden panel becomes measurable).
+// ---------------------------------------------------------------------------
+
+const boardEnv = createBoardEnv();
+const boardEnvFields = {
+  boardTransform: boardEnv.boardTransform,
+  zoomIn: boardEnv.zoomIn,
+  zoomOut: boardEnv.zoomOut,
+  zoomFit: boardEnv.zoomFit,
+  wireViewport: () => {}, // wired by mountBoards, once measurable
+};
+const galleryBoards = new Map(); // board instance id -> board component
+let boardSeq = 0;
+function boardEl(board, components, view) {
+  // Every RENDERED board is its own instance. The board environment
+  // (web/boardenv.js) keeps one view state and one live viewport per
+  // board id — the contract the live table honours by having exactly
+  // one board on its page. The gallery renders the same fixture
+  // board several times over (the four Splendor stories share the
+  // fixture board 'table-board', and Ninety-nine's board carries the
+  // same id), so under the bare fixture id all those viewports fought
+  // over a single live entry: each mount overwrote the last until the
+  // entry pointed at a hidden panel's board, and every zoom, pan and
+  // button press transformed THAT surface — the Splendor stories'
+  // canvases sat dead while the Components boards (unique fixture
+  // ids) worked. A per-instance id (the fixture id plus a sequence
+  // suffix) gives each rendered board its own state, fit and wiring,
+  // exactly like a table's. Nothing else keys off the board's id:
+  // placed components reference their zones/supplies, never the
+  // board, and no fixture declares at.board.
+  const inst = { ...board, id: `${board.id}~${++boardSeq}` };
+  galleryBoards.set(inst.id, inst);
+  return boardComponentEl(inst, components, view, boardEnvFields);
+}
+function mountBoards() {
+  boardEnv.mountAll(document, galleryBoards);
+}
+
+// ---------------------------------------------------------------------------
 // Page scaffolding — the only markup the gallery itself owns. Everything
 // inside the frames comes from render.js.
 // ---------------------------------------------------------------------------
@@ -167,6 +216,10 @@ function showTab(id) {
     tabPanels[tab.id].hidden = tab.id !== id;
     tabButtons[tab.id].classList.toggle('active', tab.id === id);
   }
+  // A panel that was hidden while its boards rendered could not be
+  // measured, so its boards deferred their fit; now it is visible,
+  // mount again (idempotent) so they fit and wire like a live table's.
+  mountBoards();
 }
 for (const tab of TABS) {
   const btn = document.createElement('button');
@@ -232,20 +285,40 @@ function ledgerPanel(entry) {
 // A view over a fixture piece map, exactly as app.js builds one over the
 // live state: public pieces plus the ghost overlay for one viewer. The
 // optional seats ride along for the builders' seat-name label
-// substitution (a seat-owned component shows its holder's name).
-function makeView(pieces, pendingEntries, viewer, seats) {
+// substitution (a seat-owned component shows its holder's name), and
+// the markers ride along for the readout tiles. piecesAt mirrors
+// app.js's viewPiecesAt EXACTLY: a public piece a pending turn takes
+// away from its public location (removed outright, or moved
+// elsewhere) is hidden wherever its crossed origin marker sits, so
+// the piece renders exactly once — ghosted, at its origin — never
+// solid with a second ghost beside it.
+function makeView(pieces, pendingEntries, viewer, seats, markers) {
   const gv = computeGhosts(pieces, pendingEntries, viewer);
   const at = (list) => (componentId, cell) =>
     list.filter(
       (g) => g.piece.location.component === componentId && (cell == null || g.piece.location.cell === cell)
     );
+  const piecesAt = (componentId, cell) => {
+    const marked = new Set(
+      gv.removed
+        .filter(
+          (g) =>
+            g.piece.location &&
+            g.piece.location.component === componentId &&
+            (cell == null || g.piece.location.cell === cell)
+        )
+        .map((g) => g.piece.id)
+    );
+    const all = Object.values(pieces).filter(
+      (p) => p.location.component === componentId && (cell == null || p.location.cell === cell)
+    );
+    return marked.size === 0 ? all : all.filter((p) => !marked.has(p.id));
+  };
   return {
     ghostView: gv,
     seats,
-    piecesAt: (componentId, cell) =>
-      Object.values(pieces).filter(
-        (p) => p.location.component === componentId && (cell == null || p.location.cell === cell)
-      ),
+    markers: markers || {},
+    piecesAt,
     ghostsAt: at(gv.ghosts),
     removedAt: at(gv.removed),
   };
@@ -387,15 +460,15 @@ section('components', 'Free zone', 'A board area with no cells: pieces sit where
   sec.appendChild(zoneComponentEl(field, makeView(zonePieces, [], 'Tyler')));
 });
 
-section('components', 'Supply — pieces left', 'Where new pieces come from. The number is how many are left to take.', (sec) => {
+section('components', 'Supply — stock', 'Where new pieces come from. The row shows the supply\'s name — its declared display name when it has one — and its stock as a bold count beside the template piece: "3x" here.', (sec) => {
   sec.appendChild(supplyRowEl(crossSupply));
 });
 
-section('components', 'Supply — empty', 'Nothing left to take: the row offers no piece.', (sec) => {
+section('components', 'Supply — empty', 'Nothing left to take: the stock reads "Empty" and the row offers no piece.', (sec) => {
   sec.appendChild(supplyRowEl(emptySupply));
 });
 
-section('components', 'Supply — a deck (stack supply)', "A stack supply holds distinct prototypes (a shuffled deck). Its template is the stack's display prototype — the card back — and each spawn deals the top prototype.", (sec) => {
+section('components', 'Supply — a deck (stack supply)', "A stack supply holds distinct prototypes (a shuffled deck). It presents the same way: its name, a bold count, and its template — the stack's display prototype, the card back — and each spawn deals the top prototype.", (sec) => {
   sec.appendChild(supplyRowEl(deckSupply));
 });
 
@@ -723,7 +796,7 @@ const canvasPieces = {
 };
 
 section('components', 'Board canvas — components placed on a board', 'A board surface with drop zones across it: zones and supplies sit in the slots the setup declared (their `at`), inside a viewport you can zoom and pan. Card zones frame themselves tight around their cards — the nobles zone and the face-up slot below are exactly as big as the tiles in them, not as big as their slots. The counters never come onto the board — they stay in the side panel.', (sec) => {
-  sec.appendChild(boardComponentEl(canvasBoard, canvasComps, makeView(canvasPieces, [], 'Tyler')));
+  sec.appendChild(boardEl(canvasBoard, canvasComps, makeView(canvasPieces, [], 'Tyler')));
 });
 
 section('components', 'Board canvas — tight card zones', 'A card zone on a board hugs its contents: an empty slot (left) is a single card-sized outline — the drop target — and a zone accumulating cards (right) frames the row it holds, fanning the cards closer together rather than sprawling when the row would outgrow its declared maximum width.', (sec) => {
@@ -737,7 +810,7 @@ section('components', 'Board canvas — tight card zones', 'A card zone on a boa
       location: { component: 'g-fan' },
     };
   });
-  sec.appendChild(boardComponentEl(tightBoard, [tightBoard, emptyCardSlot, fanZone],
+  sec.appendChild(boardEl(tightBoard, [tightBoard, emptyCardSlot, fanZone],
     makeView(fanCards, [], 'Tyler')));
 });
 
@@ -757,7 +830,7 @@ section('components', 'Board canvas — a card in a board zone, with a ghost', "
       },
     ],
   };
-  sec.appendChild(boardComponentEl(canvasBoard, canvasComps, makeView(canvasPieces, [drawTurn], 'Tyler')));
+  sec.appendChild(boardEl(canvasBoard, canvasComps, makeView(canvasPieces, [drawTurn], 'Tyler')));
 });
 
 section('components', 'Board canvas — a player gem pool', 'Splendor held gems are physical tokens, not counters: a player takes them from the bank into their pool zone on the board. Tokens carry no placed position of their own, so the renderer arranges them in a neat grid inside the zone — rows wrapping within it — while pieces dealt to a spot (the nobles and cards above) keep the exact position they were given.', (sec) => {
@@ -778,7 +851,7 @@ section('components', 'Board canvas — a player gem pool', 'Splendor held gems 
       location: { component: 'g-pool' },
     };
   });
-  sec.appendChild(boardComponentEl(poolBoard, [poolBoard, poolZone, poolBank],
+  sec.appendChild(boardEl(poolBoard, [poolBoard, poolZone, poolBank],
     makeView(poolPieces, [], 'Tyler')));
 });
 
@@ -850,11 +923,24 @@ section('tic-tac-toe', 'Finished game', 'Tyler takes the top row — three in a 
 });
 
 // ---------------------------------------------------------------------------
-// Splendor tab — the bundled game in three states. The component fixtures
-// mirror setups/splendor.json exactly: same ids, labels, kinds, `holds`
-// designations and `at` placements (the gallery test pins the rendered
-// placements against the real config, so this cannot drift silently).
-// Card faces are illustrative prototypes in the same declared-data style.
+// Splendor tab — the bundled game in four states. The component fixtures
+// mirror setups/splendor.json: same ids, labels, kinds, `holds`
+// designations and placements — the player areas included (Tyler's
+// layout, drafted here through the day on 16 Dec 2026 and saved into
+// the config once he approved it): the gem pools at the height their
+// content needs, the band components inset inside their frames with a
+// clean margin (no pool touching the frame border), each frame
+// declaring its seat so it carries the player's name as a title on
+// its top border, and the band's left edge given to two columns
+// behind the divider: the gold column, where the gold pool stays at
+// the top with the player's nobles zone beneath it (won nobles
+// cascade downward there, overlapping, each tile's score showing on
+// its top strip), and beside it the reserved column, which spans the
+// band's full height and stacks its reserved cards one below another
+// at full size — no overlap, each card wholly visible. The gallery
+// test pins the fixtures' placements against the config's, so the two
+// cannot drift silently. Card faces are illustrative prototypes in
+// the same declared-data style.
 // ---------------------------------------------------------------------------
 
 const SP_GEMS = {
@@ -862,9 +948,21 @@ const SP_GEMS = {
   ruby: ['Ruby', '#cf2e35'], diamond: ['Diamond', '#7d94a8'],
   onyx: ['Onyx', '#2b2b30'], gold: ['Gold', '#d9a41c'],
 };
+// The pools' declared display names, as in setups/splendor.json: the
+// friendly name a pool displays as (its label stays the internal name).
+const SP_DISPLAY = {
+  emerald: 'Emeralds', sapphire: 'Sapphires', ruby: 'Rubies',
+  diamond: 'Diamonds', onyx: 'Onyx', gold: 'Gold',
+};
 const SP_ROMAN = { 1: 'I', 2: 'II', 3: 'III' };
 const SP_TIER_BACK = { 1: '#2e7d46', 2: '#c99612', 3: '#2456a8' };
-const spBoardComp = { kind: 'board', id: 'table-board', label: 'Splendor table', width: 21, height: 24.5 };
+// The fixture seats: Tyler at P1 (bottom band), Janelle at P2 (top
+// band) — the names the frame titles and the prestige counters show.
+const SP_SEATS = [
+  { id: 'P1', label: 'Player 1', username: 'Tyler' },
+  { id: 'P2', label: 'Player 2', username: 'Janelle' },
+];
+const spBoardComp = { kind: 'board', id: 'table-board', label: 'Splendor table', width: 19, height: 30.25 };
 
 function spCost(spec) {
   return spec.map(([gem, count]) => {
@@ -884,92 +982,174 @@ function spCard(id, tier, gem, points, costSpec, component, positioned = true) {
   return piece;
 }
 function spNoble(id, n, costSpec, component, x) {
-  return {
+  const piece = {
     id, kind: 'noble', label: `Noble ${n}`, fromSupply: 'noble-deck', points: 3,
-    cost: spCost(costSpec), location: { component, x, y: 0.05 },
+    cost: spCost(costSpec), location: { component },
   };
+  // A noble dealt to a spread (the nobles row) carries its spot; a won
+  // noble resting in a player's nobles zone arrives spotless, like a
+  // bought card, so the zone's vertical fan lays it out.
+  if (x != null) piece.location = { component, x, y: 0.05 };
+  return piece;
 }
-function spToken(id, gem, component) {
-  const [label, color] = SP_GEMS[gem];
-  return {
-    id, kind: 'gem', label, color, image: `/assets/splendor/gems/${gem}.svg`,
-    fromSupply: `gem-${gem}`, location: { component },
-  };
-}
-
 // The full component set for one Splendor state: the board, the bank as a
 // 2×3 block beside the tiers, the decks, the noble deck, and every zone —
-// at the real config's placements.
-function spComponents(bank, decks, nobleDeckLeft) {
+// at the real config's placements, the player bands included, exactly
+// as described in the tab header above. Each
+// player's band is the config's five colour columns (pool above
+// bought-cards zone, the zone declaring the vertical fan) plus, at the
+// band's left edge behind the divider frame, two columns: the gold
+// column — the gold pool at its top, exactly where the live layout
+// keeps it, with the player's nobles zone beneath it (won nobles
+// cascade downward there, overlapping, each tile's score showing on
+// its top strip) — and the reserved column, whose zone spans the
+// band's full height and stacks its reserved cards one below another
+// at full size, no overlap, each wholly visible (the `stack`
+// display). The reserved column is exactly as tall as it needs to be:
+// the on-zone title's strip plus three full cards and their padding
+// is 392px, precisely the band's inner height — the band and the
+// board did not have to grow to hold it. The pools — bank and players'
+// alike — are supplies: a player's holdings are their pools' `remaining`
+// counts, passed in as `pools` ({ 1: {gem: n, ...}, 2: {...} }). Every
+// zone declares title: false, as in the config — except the reserved
+// zones, which declare title: 'Reserved' (shown on the zone itself) —
+// and every pool declares its gem's colour and its friendly display
+// name on the component itself, as every bought-cards zone declares
+// its colour (the reserved and nobles zones declare no colour).
+function spComponents(bank, decks, nobleDeckLeft, pools) {
   const comps = [spBoardComp];
+  // Player areas, as in the config: every band component sits 0.2
+  // units inside its frame on every side — nothing touches the border
+  // (an earlier layout had the top player's pools ON the frame's top
+  // and left edges, the gold pool clipping the corner). The top frame
+  // starts 0.3 below the board's top edge so its title, which
+  // straddles the border, is not clipped by the surface edge. Each
+  // frame declares its seat: the title it renders is that seat's
+  // player.
+  const frameAt = {
+    2: { x: 0, y: 0.3, w: 18.7, h: 8.65 }, 1: { x: 0, y: 21.5, w: 18.7, h: 8.65 },
+  };
+  const dividerAt = {
+    2: { x: 5.485, y: 0.5, w: 0.08, h: 8.25 }, 1: { x: 5.485, y: 21.7, w: 0.08, h: 8.25 },
+  };
+  for (const p of [1, 2]) {
+    comps.push({ kind: 'frame', id: `p${p}-frame`, label: `Player ${p} area`, seat: `P${p}`, at: frameAt[p] });
+    comps.push({ kind: 'frame', id: `p${p}-divider`, label: `Player ${p} reserved divider`, at: dividerAt[p] });
+  }
   const bankAt = {
-    emerald: { x: 12.5, y: 7 }, sapphire: { x: 15.25, y: 7 },
-    ruby: { x: 12.5, y: 9.4 }, diamond: { x: 15.25, y: 9.4 },
-    onyx: { x: 12.5, y: 11.8 }, gold: { x: 15.25, y: 11.8 },
+    emerald: { x: 11.75, y: 12.1 }, sapphire: { x: 14.5, y: 12.1 },
+    ruby: { x: 11.75, y: 14.5 }, diamond: { x: 14.5, y: 14.5 },
+    onyx: { x: 11.75, y: 16.9 }, gold: { x: 14.5, y: 16.9 },
   };
   for (const [key, at] of Object.entries(bankAt)) {
     const [label, color] = SP_GEMS[key];
     comps.push({
       kind: 'supply', id: `gem-${key}`,
       label: key === 'gold' ? 'Gold gems (wild)' : `${label} gems`,
-      count: key === 'gold' ? 5 : 4, remaining: bank[key],
+      displayName: SP_DISPLAY[key],
+      count: key === 'gold' ? 5 : 4, remaining: bank[key], color,
       piece: { kind: 'gem', label, color, image: `/assets/splendor/gems/${key}.svg` },
-      at: { ...at, w: 2.5, h: 2.25 },
+      at: { ...at, w: 2.6, h: 2.25 },
     });
   }
-  const tierY = { 3: 7, 2: 10.5, 1: 14 };
+  const tierY = { 3: 12.1, 2: 15.15, 1: 18.2 };
   for (const tier of [1, 2, 3]) {
     comps.push({
       kind: 'supply', id: `deck-${tier}`, label: `Tier ${SP_ROMAN[tier]} deck`,
       remaining: decks[tier], pieces: [],
       piece: { kind: 'card-back', label: `Tier ${SP_ROMAN[tier]}`, color: SP_TIER_BACK[tier], image: `/assets/splendor/backs/card-back-${tier}.svg` },
-      at: { x: 0, y: tierY[tier], w: 2, h: 3.25 },
+      at: { x: 0, y: tierY[tier], w: 2, h: 2.9 },
     });
     for (let slot = 1; slot <= 4; slot++) {
       comps.push({
         kind: 'zone', id: `tier-${tier}-slot-${slot}`, label: `Tier ${SP_ROMAN[tier]} — slot ${slot}`,
-        holds: 'card', at: { x: 2.25 + (slot - 1) * 2.5, y: tierY[tier], w: 2.25, h: 3.25 },
+        holds: 'card', title: false, at: { x: 2.15 + (slot - 1) * 2.4, y: tierY[tier], w: 2.25, h: 2.9 },
       });
     }
   }
   comps.push({
     kind: 'supply', id: 'noble-deck', label: 'Nobles deck', remaining: nobleDeckLeft, pieces: [],
     piece: { kind: 'noble-back', label: 'Noble', color: '#4a2d6e', image: '/assets/splendor/backs/noble-back.svg' },
-    at: { x: 0, y: 3.5, w: 2, h: 3.25 },
+    at: { x: 0, y: 9.05, w: 2, h: 2.9 },
+  });
+  comps.push({
+    kind: 'zone', id: 'nobles', label: 'Nobles', holds: 'card', title: false,
+    at: { x: 2.15, y: 9.05, w: 6, h: 2.9 },
   });
   // The bought-cards zones carry the config's declared sort order, as in
-  // setups/splendor.json: bonus colour (in the order declared here),
-  // then points, then tier — so a bought row groups its colours however
-  // the cards were bought.
+  // setups/splendor.json: bonus colour (a no-op inside one colour's own
+  // column), then points, then tier.
   const boughtSort = [
     { key: 'bonus.gem', order: ['emerald', 'sapphire', 'ruby', 'diamond', 'onyx'] },
     'points', 'tier',
   ];
-  const zones = [
-    ['nobles', 'Nobles', { x: 2.25, y: 3.5, w: 6, h: 3.25 }, true],
-    ['p2-reserved', 'Player 2 — reserved cards', { x: 8.5, y: 3.5, w: 4.5, h: 3.25 }, true],
-    ['p2-gems', 'Player 2 — gem pool', { x: 13.25, y: 3.5, w: 7.5, h: 3.25 }, false],
-    ['p1-gems', 'Player 1 — gem pool', { x: 0, y: 17.5, w: 7.5, h: 3.25 }, false],
-    ['p1-reserved', 'Player 1 — reserved cards', { x: 7.75, y: 17.5, w: 4.5, h: 3.25 }, true],
-    ['p2-cards', 'Player 2 — bought cards', { x: 0, y: 0, w: 21, h: 3.25 }, true, boughtSort],
-    ['p1-cards', 'Player 1 — bought cards', { x: 0, y: 21, w: 18, h: 3.25 }, true, boughtSort],
-  ];
-  for (const [id, label, at, holdsCard, sort] of zones) {
-    const zone = { kind: 'zone', id, label, at };
-    if (holdsCard) zone.holds = 'card';
-    if (sort) zone.sort = sort;
-    comps.push(zone);
+  const columnOrder = ['diamond', 'sapphire', 'emerald', 'ruby', 'onyx'];
+  const bandY = { 2: { pool: 0.5, cards: 2.75 }, 1: { pool: 21.7, cards: 23.95 } };
+  for (const p of [1, 2]) {
+    const band = bandY[p];
+    const held = (pools && pools[p]) || {};
+    comps.push({
+      kind: 'supply', id: `p${p}-gems-gold`, label: `Player ${p} — Gold pool`,
+      displayName: SP_DISPLAY.gold,
+      count: 0, remaining: held.gold || 0, color: SP_GEMS.gold[1],
+      piece: { kind: 'gem', label: 'Gold', color: SP_GEMS.gold[1], image: '/assets/splendor/gems/gold.svg' },
+      at: { x: 0.2, y: band.pool, w: 2.4, h: 2 },
+    });
+    // Beneath the gold pool, in the same column: the player's nobles
+    // zone — the home for nobles they have won, declaring the
+    // vertical fan so the tiles cascade downward, overlapping, each
+    // tile's top strip (its score) staying visible however many pile
+    // up. It takes the rest of the column's height, the bought-cards
+    // row's span. Its sort keeps the cascade's order deterministic:
+    // points, then the tile's name. It declares no title and no
+    // colour — it reads by its place in the column and by the tiles
+    // themselves.
+    comps.push({
+      kind: 'zone', id: `p${p}-nobles`, label: `Player ${p} — Nobles`,
+      holds: 'card', fan: 'vertical', sort: ['points', 'label'],
+      title: false, at: { x: 0.2, y: band.cards, w: 2.4, h: 6 },
+    });
+    // Beside the gold column: the reserved column. Its zone spans
+    // the band's full height and declares the stack display — its
+    // cards (at most three, as Splendor allows) sit one below
+    // another at full size under the on-zone "Reserved" title, no
+    // overlap, each wholly visible, in the config's reserved sort
+    // order. Title strip + three full cards + padding is exactly the
+    // band's inner height, so the column fits without the band
+    // growing.
+    comps.push({
+      kind: 'zone', id: `p${p}-reserved`, label: `Player ${p} — reserved cards`,
+      holds: 'card', stack: 'vertical',
+      sort: ['points', 'tier', { key: 'bonus.gem', order: ['emerald', 'sapphire', 'ruby', 'diamond', 'onyx'] }],
+      title: 'Reserved', at: { x: 2.75, y: band.pool, w: 2.4, h: 8.25 },
+    });
+    columnOrder.forEach((key, i) => {
+      const x = Math.round((5.9 + 2.55 * i) * 100) / 100;
+      const [label, color] = SP_GEMS[key];
+      comps.push({
+        kind: 'supply', id: `p${p}-gems-${key}`, label: `Player ${p} — ${label} pool`,
+        displayName: SP_DISPLAY[key],
+        count: 0, remaining: held[key] || 0, color,
+        piece: { kind: 'gem', label, color, image: `/assets/splendor/gems/${key}.svg` },
+        at: { x, y: band.pool, w: 2.4, h: 2 },
+      });
+      comps.push({
+        kind: 'zone', id: `p${p}-cards-${key}`, label: `Player ${p} — ${label} cards`,
+        holds: 'card', fan: 'vertical', sort: boughtSort, title: false, color,
+        at: { x, y: band.cards, w: 2.4, h: 6 },
+      });
+    });
   }
   return comps;
 }
 
-function spStateSection(name, note, { bank, decks, nobleDeckLeft, pieces, prestige }) {
+function spStateSection(name, note, { bank, decks, nobleDeckLeft, pieces, prestige, pools }) {
   section('splendor', name, note, (sec) => {
-    sec.appendChild(boardComponentEl(spBoardComp, spComponents(bank, decks, nobleDeckLeft),
-      makeView(pieces, [], 'Tyler')));
+    sec.appendChild(boardEl(spBoardComp, spComponents(bank, decks, nobleDeckLeft, pools),
+      makeView(pieces, [], 'Tyler', SP_SEATS)));
     const p = panel('Counters');
-    p.appendChild(counterRowEl({ kind: 'counter', id: 'p1-prestige', label: 'P1 Prestige', value: prestige[0] }));
-    p.appendChild(counterRowEl({ kind: 'counter', id: 'p2-prestige', label: 'P2 Prestige', value: prestige[1] }));
+    p.appendChild(counterRowEl({ kind: 'counter', id: 'p1-prestige', label: 'P1 Prestige', seat: 'P1', value: prestige[0] }, undefined, SP_SEATS));
+    p.appendChild(counterRowEl({ kind: 'counter', id: 'p2-prestige', label: 'P2 Prestige', seat: 'P2', value: prestige[1] }, undefined, SP_SEATS));
     sec.appendChild(p);
   });
 }
@@ -998,9 +1178,10 @@ function spStateSection(name, note, { bank, decks, nobleDeckLeft, pieces, presti
   pieces.fn1 = spNoble('fn1', 1, [['emerald', 4], ['ruby', 4]], 'nobles', 0.02);
   pieces.fn2 = spNoble('fn2', 2, [['sapphire', 4], ['diamond', 4]], 'nobles', 0.35);
   pieces.fn3 = spNoble('fn3', 3, [['onyx', 3], ['ruby', 3], ['emerald', 3]], 'nobles', 0.68);
-  spStateSection('Fresh deal', 'A new two-player game as the setup deals it: twelve face-up cards across the three tiers, three nobles, the bank full (four of each colour, five gold), and both pools empty. Note the card faces: each is washed with a light tint of the colour it declares — the same colour as its border — so the bonus reads at a glance.',
+  spStateSection('Fresh deal', 'The player areas as the setup deals them: the pools are the height their content needs, every band component sits inside its frame with a clean margin (nothing touches the border), and each frame carries its player\'s name on its top border: Janelle above, Tyler below. A new two-player game as the setup deals it: twelve face-up cards across the three tiers, three nobles, the bank full (four of each colour, five gold), and every player pool empty. Note the pools: they are supplies, like the bank\'s — a player\'s holdings are the counts in their six pools — and empty or not, each is shaded and outlined in its gem\'s colour, so its colour reads at a glance. Each pool goes by its friendly name — "Diamonds", "Rubies", "Gold" — with its stock shown as a bold count beside the gem, or "Empty"; the bought-card zones are shaded in their colour too, so an empty column still says which colour belongs there. At the band\'s left, behind its divider, stand two columns: the gold column — the gold pool at its top, where it has always sat, with the player\'s nobles zone beneath it, where each noble they win will cascade downward, overlapping, its score showing on its top strip — and the reserved column: the one titled zone on the table, "Reserved" written on the zone itself, spanning the band\'s full height, its reserved cards stacked one below another at full size — no overlap, each wholly visible. Note the card faces too: each is washed with a light tint of the colour it declares — the same colour as its border — so the bonus reads at a glance.',
     { bank: { emerald: 4, sapphire: 4, ruby: 4, diamond: 4, onyx: 4, gold: 5 },
-      decks: { 1: 36, 2: 26, 3: 16 }, nobleDeckLeft: 7, pieces, prestige: [0, 0] });
+      decks: { 1: 36, 2: 26, 3: 16 }, nobleDeckLeft: 7, pieces, prestige: [0, 0],
+      pools: { 1: {}, 2: {} } });
 }
 
 // Mid-game: gems in both pools, cards bought and reserved, one noble gone.
@@ -1027,21 +1208,16 @@ function spStateSection(name, note, { bank, decks, nobleDeckLeft, pieces, presti
   pieces.mn1 = spNoble('mn1', 4, [['diamond', 4], ['onyx', 4]], 'nobles', 0.02);
   pieces.mn2 = spNoble('mn2', 5, [['emerald', 3], ['sapphire', 3], ['ruby', 3]], 'nobles', 0.35);
   // Player 1: two bought cards (1 + 2 = 3 prestige), one reserved, four tokens.
-  pieces.mb1 = spCard('mb1', 2, 'sapphire', 1, [['sapphire', 2], ['emerald', 2], ['ruby', 3]], 'p1-cards', false);
-  pieces.mb2 = spCard('mb2', 2, 'emerald', 2, [['ruby', 1], ['diamond', 4], ['sapphire', 2]], 'p1-cards', false);
+  pieces.mb1 = spCard('mb1', 2, 'sapphire', 1, [['sapphire', 2], ['emerald', 2], ['ruby', 3]], 'p1-cards-sapphire', false);
+  pieces.mb2 = spCard('mb2', 2, 'emerald', 2, [['ruby', 1], ['diamond', 4], ['sapphire', 2]], 'p1-cards-emerald', false);
   pieces.mr1 = spCard('mr1', 1, 'ruby', 0, [['emerald', 2], ['diamond', 1]], 'p1-reserved', false);
-  ['emerald', 'emerald', 'ruby', 'gold'].forEach((gem, i) => {
-    pieces[`mt${i}`] = spToken(`mt${i}`, gem, 'p1-gems');
-  });
   // Player 2: one bought card (2) and a noble (3) = 5 prestige, three tokens.
-  pieces.mu1 = spCard('mu1', 3, 'diamond', 2, [['emerald', 5], ['sapphire', 3]], 'p2-cards', false);
-  pieces.mu2 = spNoble('mu2', 1, [['emerald', 4], ['ruby', 4]], 'p2-cards', 0.02);
-  ['sapphire', 'sapphire', 'diamond'].forEach((gem, i) => {
-    pieces[`mv${i}`] = spToken(`mv${i}`, gem, 'p2-gems');
-  });
-  spStateSection('Mid-game', 'A game under way: Player 1 holds four tokens and has bought two cards (3 prestige) with a third reserved; Player 2 has bought one card and taken a noble (5 prestige). The bank shows what has been taken, the face-up slots have refilled with new cards, and one noble has left the row.',
+  pieces.mu1 = spCard('mu1', 3, 'diamond', 2, [['emerald', 5], ['sapphire', 3]], 'p2-cards-diamond', false);
+  pieces.mu2 = spNoble('mu2', 1, [['emerald', 4], ['ruby', 4]], 'p2-nobles');
+  spStateSection('Mid-game', 'A game under way: Player 1\'s pools hold four tokens (two emerald, a ruby, a gold) and they have bought two cards (3 prestige) with a third reserved; Player 2 has bought one card and taken a noble (5 prestige) — the noble rests in their nobles zone, beneath their gold pool — with three tokens in their pools. The bank shows what has been taken, the face-up slots have refilled with new cards, and one noble has left the row.',
     { bank: { emerald: 2, sapphire: 2, ruby: 3, diamond: 3, onyx: 4, gold: 4 },
-      decks: { 1: 33, 2: 24, 3: 15 }, nobleDeckLeft: 7, pieces, prestige: [3, 5] });
+      decks: { 1: 33, 2: 24, 3: 15 }, nobleDeckLeft: 7, pieces, prestige: [3, 5],
+      pools: { 1: { emerald: 2, ruby: 1, gold: 1 }, 2: { sapphire: 2, diamond: 1 } } });
 }
 
 // Late game: full bought rows, a noble each, thin decks, low bank.
@@ -1069,24 +1245,91 @@ function spStateSection(name, note, { bank, decks, nobleDeckLeft, pieces, presti
   // Player 1: seven bought cards (13 prestige) plus a noble (3) = 16.
   [[3, 'sapphire', 3], [2, 'emerald', 2], [2, 'ruby', 2], [2, 'diamond', 2],
    [1, 'onyx', 2], [1, 'sapphire', 1], [1, 'emerald', 1]].forEach(([tier, gem, points], i) => {
-    pieces[`lb${i}`] = spCard(`lb${i}`, tier, gem, points, [['emerald', 1]], 'p1-cards', false);
+    pieces[`lb${i}`] = spCard(`lb${i}`, tier, gem, points, [['emerald', 1]], `p1-cards-${gem}`, false);
   });
-  pieces.lb7 = spNoble('lb7', 2, [['sapphire', 4], ['diamond', 4]], 'p1-cards', 0.02);
-  ['emerald', 'ruby', 'gold'].forEach((gem, i) => {
-    pieces[`lt${i}`] = spToken(`lt${i}`, gem, 'p1-gems');
-  });
+  pieces.lb7 = spNoble('lb7', 2, [['sapphire', 4], ['diamond', 4]], 'p1-nobles');
   // Player 2: six bought cards (10 prestige) plus a noble (3) = 13.
   [[3, 'onyx', 3], [2, 'sapphire', 2], [2, 'emerald', 2], [1, 'ruby', 1],
    [1, 'diamond', 1], [1, 'sapphire', 1]].forEach(([tier, gem, points], i) => {
-    pieces[`lu${i}`] = spCard(`lu${i}`, tier, gem, points, [['ruby', 1]], 'p2-cards', false);
+    pieces[`lu${i}`] = spCard(`lu${i}`, tier, gem, points, [['ruby', 1]], `p2-cards-${gem}`, false);
   });
-  pieces.lu6 = spNoble('lu6', 3, [['onyx', 3], ['ruby', 3], ['emerald', 3]], 'p2-cards', 0.02);
-  ['sapphire', 'onyx'].forEach((gem, i) => {
-    pieces[`lv${i}`] = spToken(`lv${i}`, gem, 'p2-gems');
-  });
-  spStateSection('Late game', 'Near the end: Player 1 has crossed 15 (16 prestige — seven bought cards and a noble) so the final round is triggered; Player 2 sits on 13. The bought rows fan their cards to fit — and line them up in the zones\' declared sort order, grouped by bonus colour (emerald, sapphire, ruby, diamond, onyx), points ascending within a colour, the noble tile last. The decks are thin, the bank is low, and one noble remains unclaimed.',
+  pieces.lu6 = spNoble('lu6', 3, [['onyx', 3], ['ruby', 3], ['emerald', 3]], 'p2-nobles');
+  spStateSection('Late game', 'Near the end: Player 1 has crossed 15 (16 prestige — seven bought cards and a noble) so the final round is triggered; Player 2 sits on 13. The bought cards stand in their colour columns, fanned downward so each card\'s colour and points stay visible at its top; within a column they sit in the zones\' declared sort order (points ascending), and each won noble rests in its owner\'s nobles zone, beneath the gold pool. The decks are thin, the bank is low, and one noble remains unclaimed.',
     { bank: { emerald: 1, sapphire: 0, ruby: 2, diamond: 1, onyx: 2, gold: 1 },
-      decks: { 1: 30, 2: 18, 3: 9 }, nobleDeckLeft: 7, pieces, prestige: [16, 13] });
+      decks: { 1: 30, 2: 18, 3: 9 }, nobleDeckLeft: 7, pieces, prestige: [16, 13],
+      pools: { 1: { emerald: 1, ruby: 1, gold: 1 }, 2: { sapphire: 1, onyx: 1 } } });
+}
+
+// End game: the worst case — a deliberately over-full board, past the
+// winning score, so crowding can be judged at its extreme. Both
+// players' fans are packed (Player 1's emerald column holds eight
+// cards, enough to push the cascade to its tightest step), the
+// reserved zones are occupied, Player 1 has taken two nobles (stacked
+// in their nobles zone) and Player 2 one, the bank is nearly dry and
+// the decks are almost gone.
+{
+  const pieces = {};
+  const slots = [
+    [3, 'onyx', 5, [['diamond', 7]]],
+    [3, 'diamond', 4, [['emerald', 3], ['ruby', 3], ['onyx', 3]]],
+    [3, 'emerald', 4, [['diamond', 3], ['sapphire', 3], ['ruby', 3], ['onyx', 1]]],
+    [3, 'sapphire', 3, [['sapphire', 3], ['emerald', 3], ['ruby', 3]]],
+    [2, 'ruby', 2, [['emerald', 3], ['onyx', 3]]],
+    [2, 'diamond', 1, [['onyx', 3], ['sapphire', 2]]],
+    [2, 'onyx', 2, [['diamond', 3], ['ruby', 2], ['emerald', 2]]],
+    [2, 'sapphire', 1, [['sapphire', 2], ['emerald', 2], ['ruby', 3]]],
+    [1, 'emerald', 0, [['sapphire', 1], ['ruby', 1], ['onyx', 1]]],
+    [1, 'ruby', 0, [['emerald', 2], ['diamond', 1]]],
+    [1, 'sapphire', 0, [['emerald', 1], ['diamond', 1], ['onyx', 1]]],
+    [1, 'diamond', 0, [['ruby', 2], ['onyx', 1]]],
+  ];
+  slots.forEach(([tier, gem, points, cost], i) => {
+    const slot = (i % 4) + 1;
+    pieces[`ed${i}`] = spCard(`ed${i}`, tier, gem, points, cost, `tier-${tier}-slot-${slot}`);
+  });
+  pieces.en1 = spNoble('en1', 7, [['emerald', 3], ['sapphire', 3], ['diamond', 3]], 'nobles', 0.02);
+  // Player 1: 19 bought cards (19 prestige) plus two nobles (6) = 25.
+  const p1Bought = {
+    emerald: [[1, 0], [1, 0], [1, 0], [2, 1], [2, 1], [2, 1], [3, 2], [3, 2]],
+    sapphire: [[1, 0], [1, 0], [2, 1], [2, 1], [3, 2]],
+    ruby: [[1, 0], [2, 1], [2, 1], [3, 2]],
+    diamond: [[1, 0], [2, 1], [3, 2]],
+    onyx: [[1, 0], [2, 1]],
+  };
+  let eb = 0;
+  for (const [gem, cards] of Object.entries(p1Bought)) {
+    for (const [tier, points] of cards) {
+      pieces[`eb${eb}`] = spCard(`eb${eb}`, tier, gem, points, [['emerald', 1]], `p1-cards-${gem}`, false);
+      eb++;
+    }
+  }
+  pieces.ebN = spNoble('ebN', 2, [['sapphire', 4], ['diamond', 4]], 'p1-nobles');
+  pieces.ebN2 = spNoble('ebN2', 8, [['emerald', 4], ['sapphire', 4]], 'p1-nobles');
+  pieces.er0 = spCard('er0', 2, 'ruby', 1, [['emerald', 3], ['diamond', 2]], 'p1-reserved', false);
+  pieces.er1 = spCard('er1', 1, 'sapphire', 0, [['diamond', 2], ['ruby', 1]], 'p1-reserved', false);
+  pieces.er2 = spCard('er2', 3, 'onyx', 3, [['diamond', 3], ['ruby', 2], ['emerald', 2]], 'p1-reserved', false);
+  // Player 2: 20 bought cards (20 prestige) plus a noble (3) = 23.
+  const p2Bought = {
+    ruby: [[1, 0], [1, 0], [1, 1], [2, 1], [2, 1], [3, 2], [3, 3]],
+    onyx: [[1, 0], [1, 0], [2, 1], [2, 1], [3, 2]],
+    diamond: [[1, 0], [2, 1], [2, 1], [3, 2]],
+    emerald: [[1, 0], [2, 1], [3, 2]],
+    sapphire: [[1, 0], [2, 1]],
+  };
+  let eu = 0;
+  for (const [gem, cards] of Object.entries(p2Bought)) {
+    for (const [tier, points] of cards) {
+      pieces[`eu${eu}`] = spCard(`eu${eu}`, tier, gem, points, [['ruby', 1]], `p2-cards-${gem}`, false);
+      eu++;
+    }
+  }
+  pieces.euN = spNoble('euN', 3, [['onyx', 3], ['ruby', 3], ['emerald', 3]], 'p2-nobles');
+  pieces.eur0 = spCard('eur0', 1, 'diamond', 0, [['emerald', 1], ['sapphire', 1], ['ruby', 1]], 'p2-reserved', false);
+  pieces.eur1 = spCard('eur1', 2, 'emerald', 2, [['ruby', 1], ['diamond', 4], ['sapphire', 2]], 'p2-reserved', false);
+  spStateSection('End game', 'The worst case, on purpose: a board played past the winning score so the crowding can be judged at its extreme. Player 1 (25 prestige) has nineteen bought cards — eight of them emerald, a column full enough to squeeze the fan\'s cascade to its tightest step — plus two nobles overlapping in their nobles zone beneath the gold pool, both scores showing on their top strips, and a full set of three reserved cards stacked in their reserved column, each wholly visible; Player 2 (23) has twenty cards, a noble in their nobles zone and two reserved. Some pools are stocked, others sit empty (still shaded in their colour), the bank is nearly dry — two colours and the gold are gone — the decks are almost exhausted, and one noble is still unclaimed.',
+    { bank: { emerald: 0, sapphire: 1, ruby: 0, diamond: 2, onyx: 1, gold: 0 },
+      decks: { 1: 9, 2: 5, 3: 1 }, nobleDeckLeft: 5, pieces, prestige: [25, 23],
+      pools: { 1: { emerald: 3, sapphire: 2, onyx: 1, gold: 1 }, 2: { ruby: 2, diamond: 2, sapphire: 1 } } });
 }
 
 // ---------------------------------------------------------------------------
@@ -1125,28 +1368,39 @@ function nnComponents(deckRemaining) {
     piece: { kind: 'card-back', label: 'Deck', color: '#7a1f2b', image: '/assets/cards/card-back.svg' },
     at: { x: 0, y: 8, w: 2, h: 3.25 },
   }, {
-    kind: 'zone', id: 'trick', label: 'Trick', holds: 'card', at: { x: 3, y: 8, w: 6, h: 3.25 },
+    kind: 'zone', id: 'trick', label: 'Trick', holds: 'card', at: { x: 3, y: 8, w: 12, h: 3.25 },
   }, {
-    kind: 'zone', id: 'revealed-bids', label: 'Revealed bids', holds: 'card', at: { x: 10, y: 8, w: 6, h: 3.25 },
+    kind: 'readout', id: 'trump-readout', label: 'Trump', marker: 'trump', at: { x: 15, y: 8, w: 2.5, h: 1.55 },
+  }, {
+    kind: 'readout', id: 'lead-readout', label: 'To lead', marker: 'lead', at: { x: 15, y: 9.7, w: 2.5, h: 1.55 },
   }];
   const rows = [['p2', 'Player 2', 0], ['p3', 'Player 3', 4], ['p1', 'Player 1', 12]];
   for (const [key, label, y] of rows) {
     comps.push({ kind: 'zone', id: `${key}-bid`, label: `${label} — bid cards`, holds: 'card', at: { x: 0, y, w: 6, h: 3.25 } });
     comps.push({ kind: 'zone', id: `${key}-hand`, label: `${label} — hand`, holds: 'card', sort: ['suitOrder', 'rankOrder'], at: { x: 2.5, y, w: 12, h: 3.25 } });
-    comps.push({ kind: 'zone', id: `${key}-won`, label: `${label} — won tricks`, holds: 'card', at: { x: 15, y, w: 2.5, h: 3.25 } });
   }
   return comps;
 }
-function nnStateSection(name, note, { deckRemaining, pieces, scores }) {
+// The fixture seats — the same names as the private-hand pair below:
+// Tyler at P1, Janelle at P2, Sam at P3. The view carries them (and
+// the markers) exactly as a live table's state read does, so the
+// readout tiles show their markers' values and the seat-owned score
+// counters show their players' names, as on a real table.
+const NN_SEATS = [
+  { id: 'P1', label: 'Player 1', username: 'Tyler' },
+  { id: 'P2', label: 'Player 2', username: 'Janelle' },
+  { id: 'P3', label: 'Player 3', username: 'Sam' },
+];
+function nnStateSection(name, note, { deckRemaining, pieces, scores, markers }) {
   section('ninety-nine', name, note, (sec) => {
-    sec.appendChild(boardComponentEl(nnBoardComp, nnComponents(deckRemaining),
-      makeView(pieces, [], 'Tyler')));
+    sec.appendChild(boardEl(nnBoardComp, nnComponents(deckRemaining),
+      makeView(pieces, [], 'Tyler', NN_SEATS, markers)));
     const p = panel('Counters');
     ['p1', 'p2', 'p3'].forEach((key, i) => {
       p.appendChild(counterRowEl({
-        kind: 'counter', id: `${key}-score`,
+        kind: 'counter', id: `${key}-score`, seat: key.toUpperCase(),
         label: `${key.toUpperCase()} Score`, value: scores[i],
-      }));
+      }, undefined, NN_SEATS));
     });
     sec.appendChild(p);
   });
@@ -1164,8 +1418,8 @@ function nnStateSection(name, note, { deckRemaining, pieces, scores }) {
       pieces[`nh-${key}-${i}`] = nnCard(`nh-${key}-${i}`, label, `${key}-hand`);
     });
   }
-  nnStateSection('Fresh deal', 'A new game dealt from the classic deck\'s 36-card pack (ranks 6 to ace): twelve cards in each hand, the deck empty, bid zones and won-trick areas waiting. Each face is drawn from the card\'s declared rank, suit and colour — red suits over a pale rose tint, black suits over pale grey.',
-    { deckRemaining: 0, pieces, scores: [0, 0, 0] });
+  nnStateSection('Fresh deal', 'A new game dealt from the classic deck\'s 36-card pack (ranks 6 to ace): twelve cards in each hand, the deck empty, bid zones waiting. Each face is drawn from the card\'s declared rank, suit and colour — red suits over a pale rose tint, black suits over pale grey. The readout tiles show dashes: the first deal is played at no trump and nobody has led yet — the tiles show their markers, and neither marker is set.',
+    { deckRemaining: 0, pieces, scores: [0, 0, 0], markers: {} });
 }
 
 {
@@ -1179,17 +1433,17 @@ function nnStateSection(name, note, { deckRemaining, pieces, scores }) {
   put('nb1-', ['K♠', '7♦', '6♣'], 'p1-bid');
   put('nb2-', ['Q♥', '9♦', '8♣'], 'p2-bid');
   put('nb3-', ['10♥', 'A♦', '7♣'], 'p3-bid');
-  // Two tricks played: Player 1 won the first, Player 3 the second.
-  put('nw1-', ['A♠', 'Q♠', '10♠'], 'p1-won');
-  put('nw3-', ['K♥', 'J♥', '9♥'], 'p3-won');
+  // Two tricks played: Player 1 took the first, Player 3 the second —
+  // the played cards went back into the deck (six cards are in it
+  // again); on a live table each player's tricks counter counts them.
   // A third trick is in the centre: Player 2 led, Player 1 followed,
   // Player 3 is to play.
   put('nt-', ['J♦', 'K♦'], 'trick');
   put('nh1-', ['9♠', 'A♥', '8♥', 'J♠', 'Q♣', '6♠'], 'p1-hand');
   put('nh2-', ['7♠', '6♥', 'A♣', '10♣', 'Q♦', '8♦'], 'p2-hand');
   put('nh3-', ['8♠', '7♥', '10♦', '6♦', 'J♣', '9♣', 'K♣'], 'p3-hand');
-  nnStateSection('Mid-game — a trick in the centre', 'Two tricks down: each player has set their three bid-cards aside (their suits encode the bids — a club is 3 tricks, a heart 2, a spade 1, a diamond 0), Player 1 and Player 3 have a won trick each, and a third trick sits in the centre waiting on Player 3. The hands line up in their declared sort order — grouped by suit (clubs, hearts, spades, diamonds), ascending rank within a suit — however the cards were dealt or played. The score counters carry the totals from earlier deals.',
-    { deckRemaining: 0, pieces, scores: [24, 17, 31] });
+  nnStateSection('Mid-game — a trick in the centre', 'Two tricks down: each player has set their three bid-cards aside (their suits encode the bids — a club is 3 tricks, a heart 2, a spade 1, a diamond 0), Player 1 and Player 3 have taken a trick each — the played cards went back into the deck — and a third trick sits in the centre waiting on Player 3. The hands line up in their declared sort order — grouped by suit (clubs, hearts, spades, diamonds), ascending rank within a suit — however the cards were dealt or played. The score counters carry the totals from earlier deals.',
+    { deckRemaining: 6, pieces, scores: [24, 17, 31], markers: { trump: 'Hearts', lead: 'P2' } });
 }
 
 // Private hands — the same hand through the real per-viewer read path.
@@ -1241,3 +1495,517 @@ section('ninety-nine', 'Private hand — the owner\'s view', 'A hand zone can be
 section('ninety-nine', 'Private hand — an opponent\'s view', 'The SAME hand, read back as another player: the server returns face-down placeholders and the count — the cards\' identities are not in the payload at all, so no client could show them. The table\'s GM is the one other reader who sees the faces.', (sec) => {
   sec.appendChild(zoneComponentEl(nnHandComp, makeView(nnOpponentSummary.pieces, [], 'Janelle', nnOpponentSummary.seats)));
 });
+
+
+// ---------------------------------------------------------------------------
+// Component stories — the Components tab as a storybook (Tyler,
+// 16 Dec 2026: "its why storybook seemed good"). One section per
+// component KIND the engine has (board, grid, zone, supply, counter,
+// readout, scorecard, frame — and dice, which are a piece prototype
+// rather than a kind, told through the zones that hold them). Each
+// section shows NAMED STORIES: one per state combination the kind can
+// be in, enumerated from its actual declaration vocabulary (the
+// attributes validateSetup and the renderer know — displayName,
+// color, seat, title, fan, stack, sort, private, roll, holds, at) — and a
+// PLAYGROUND: dropdowns for that kind's attributes over a featured
+// instance, re-rendering it live through the same builders as
+// everything else on this page. Nothing here is a mock: every story
+// and every playground render goes through web/render.js, the code a
+// live table renders with.
+// ---------------------------------------------------------------------------
+
+function clearEl(el) {
+  if (typeof el.replaceChildren === 'function') { el.replaceChildren(); return; }
+  el.children.length = 0; // DOM-shim fallback (the gallery tests)
+}
+
+const storybookSections = [];
+function storySection(name, note, build) {
+  section('components', name, note, build);
+  const sec = tabPanels.components.children[tabPanels.components.children.length - 1];
+  sec.classList.add('storybook-group');
+  storybookSections.push(sec);
+}
+function story(parent, name, build) {
+  const wrap = document.createElement('div');
+  wrap.className = 'story';
+  const h = document.createElement('h4');
+  h.className = 'story-name';
+  h.textContent = name;
+  wrap.appendChild(h);
+  build(wrap);
+  parent.appendChild(wrap);
+}
+// The controls panel: one labelled dropdown per attribute; changing
+// any of them re-renders the featured instance in the stage below.
+function playground(parent, controls, render) {
+  const wrap = document.createElement('div');
+  wrap.className = 'playground';
+  const h = document.createElement('h4');
+  h.className = 'story-name';
+  h.textContent = 'Playground — change the controls and the instance re-renders';
+  const panelEl = document.createElement('div');
+  panelEl.className = 'controls-panel';
+  const stage = document.createElement('div');
+  stage.className = 'playground-stage';
+  const state = {};
+  const rerender = () => {
+    clearEl(stage);
+    stage.appendChild(render({ ...state }));
+    // A board playground's re-render builds a FRESH viewport element
+    // that has never been mounted; mount again (idempotent) so it
+    // fits and wires at once instead of sitting dead until the next
+    // tab switch runs the mount pass.
+    mountBoards();
+  };
+  for (const c of controls) {
+    state[c.key] = c.options[0][0];
+    const lab = document.createElement('label');
+    lab.className = 'control';
+    const span = document.createElement('span');
+    span.textContent = c.label;
+    const sel = document.createElement('select');
+    sel.dataset.control = c.key;
+    for (const [value, label] of c.options) {
+      const opt = document.createElement('option');
+      opt.value = value;
+      opt.textContent = label;
+      sel.appendChild(opt);
+    }
+    sel.value = state[c.key];
+    sel.addEventListener('change', () => { state[c.key] = sel.value; rerender(); });
+    lab.append(span, sel);
+    panelEl.appendChild(lab);
+  }
+  wrap.append(h, panelEl, stage);
+  parent.appendChild(wrap);
+  rerender();
+}
+
+const PG_SEATS = [
+  { id: 'P1', label: 'Player 1', username: 'Tyler' },
+  { id: 'P2', label: 'Player 2', username: 'Sam' },
+];
+const pgGemProto = { kind: 'gem', label: 'Sapphire', color: '#2569c4', image: '/assets/splendor/gems/sapphire.svg' };
+const pgSupplyBase = { kind: 'supply', id: 'pg-supply', label: 'Sapphire gems', count: 12, piece: pgGemProto };
+
+// --- Supply ---------------------------------------------------------------
+storySection('Stories — Supply', 'A supply is where new pieces come from: a name (its label, or its declared displayName when it has one), a stock shown as a bold count beside the template piece — or "Empty" — and an optional declared colour that shades and outlines the row. A stack supply (a deck) holds distinct prototypes and presents the same way, its back as the template. Supplies render in the side panel, or placed on a board in a slot.', (sec) => {
+  story(sec, 'Panel row — plain label, stock 3x', (w) => {
+    w.appendChild(supplyRowEl({ ...pgSupplyBase, remaining: 3 }));
+  });
+  story(sec, 'Panel row — display name + declared colour (the "Sapphires" pool)', (w) => {
+    w.appendChild(supplyRowEl({ ...pgSupplyBase, remaining: 3, displayName: 'Sapphires', color: '#2569c4' }));
+  });
+  story(sec, 'Panel row — stock 1x', (w) => {
+    w.appendChild(supplyRowEl({ ...pgSupplyBase, remaining: 1 }));
+  });
+  story(sec, 'Panel row — Empty', (w) => {
+    w.appendChild(supplyRowEl({ ...pgSupplyBase, remaining: 0, displayName: 'Sapphires', color: '#2569c4' }));
+  });
+  story(sec, 'Panel row — seat-owned (the label takes the holder\'s name)', (w) => {
+    w.appendChild(supplyRowEl(
+      { kind: 'supply', id: 'pg-supply-seat', label: 'Player 1 — gems', count: 4, remaining: 2, seat: 'P1', piece: pgGemProto },
+      undefined, PG_SEATS));
+  });
+  story(sec, 'Stack supply — a deck (distinct prototypes, the back as template)', (w) => {
+    w.appendChild(supplyRowEl(deckSupply));
+  });
+  story(sec, 'On the board — a placed supply fills its slot', (w) => {
+    const b = { kind: 'board', id: 'pg-board-supply', label: 'Supply board', width: 5, height: 2.6 };
+    const s = { ...pgSupplyBase, id: 'pg-supply-board', remaining: 4, displayName: 'Sapphires', color: '#2569c4', at: { x: 0, y: 0, w: 2.6, h: 2.25 } };
+    w.appendChild(boardEl(b, [b, s], makeView({}, [], 'Tyler')));
+  });
+  playground(sec, [
+    { key: 'displayName', label: 'displayName', options: [['', '— none (label shows)'], ['Sapphires', '"Sapphires"']] },
+    { key: 'color', label: 'color', options: [['', '— undeclared'], ['#2569c4', 'sapphire blue'], ['#1a9e54', 'emerald green'], ['#cf2e35', 'ruby red']] },
+    { key: 'stock', label: 'stock', options: [['3', '3x'], ['0', 'Empty (0)'], ['1', '1x'], ['12', '12x']] },
+  ], (state) => supplyRowEl({
+    ...pgSupplyBase, id: 'pg-supply-live', remaining: Number(state.stock),
+    ...(state.displayName ? { displayName: state.displayName } : {}),
+    ...(state.color ? { color: state.color } : {}),
+  }));
+});
+
+// --- Zone -------------------------------------------------------------------
+storySection('Stories — Zone', 'A zone is a drop area. Its declarations: a title (header by default; title: false hides it; a string puts that text ON the zone), a declared colour (shade + outline), a sort order for its contents, a fan for cards on a board (vertical cascades them downward, horizontal sideways), a stack for cards on a board (vertical lays them one below another at full size, never overlapping), a private holder whose contents are redacted for everyone else, and — for dice — whether it offers a roll (roll: false never does).', (sec) => {
+  const gemIn = (id, zoneId, i) => ({
+    id, kind: 'gem', label: 'Sapphire', color: '#2569c4',
+    image: '/assets/splendor/gems/sapphire.svg', fromSupply: 'pg-supply',
+    location: { component: zoneId },
+  });
+  story(sec, 'Header title — empty', (w) => {
+    w.appendChild(zoneComponentEl({ kind: 'zone', id: 'pg-z-empty', label: 'Open field' }, makeView({}, [], 'Tyler')));
+  });
+  story(sec, 'Header title — occupied (pieces flow into the grid)', (w) => {
+    const pieces = { a: gemIn('za', 'pg-z-full', 0), b: gemIn('zb', 'pg-z-full', 1), c: gemIn('zc', 'pg-z-full', 2) };
+    w.appendChild(zoneComponentEl({ kind: 'zone', id: 'pg-z-full', label: 'Open field' }, makeView(pieces, [], 'Tyler')));
+  });
+  story(sec, 'Title suppressed — title: false', (w) => {
+    const pieces = { a: gemIn('zd', 'pg-z-notitle', 0) };
+    w.appendChild(zoneComponentEl({ kind: 'zone', id: 'pg-z-notitle', label: 'Hidden name', title: false }, makeView(pieces, [], 'Tyler')));
+  });
+  story(sec, 'Title on the zone — title: "Reserved"', (w) => {
+    w.appendChild(zoneComponentEl({ kind: 'zone', id: 'pg-z-onzone', label: 'Reserved cards', title: 'Reserved' }, makeView({}, [], 'Tyler')));
+  });
+  story(sec, 'Stacked, no overlap — stack: "vertical" (cards at full size, one below another)', (w) => {
+    const b = { kind: 'board', id: 'pg-board-stack', label: 'Stack board', width: 2.8, height: 8.65 };
+    const zone = {
+      kind: 'zone', id: 'pg-z-stack', label: 'Reserved cards', holds: 'card', stack: 'vertical',
+      title: 'Reserved', sort: ['points'],
+      at: { x: 0.2, y: 0.2, w: 2.4, h: 8.25 },
+    };
+    const pieces = {};
+    [[2, 'sapphire', 2], [1, 'ruby', 0], [3, 'onyx', 3]].forEach(([tier, gem, points], i) => {
+      pieces[`ps${i}`] = spCard(`ps${i}`, tier, gem, points, [['emerald', 1]], 'pg-z-stack', false);
+    });
+    w.appendChild(boardEl(b, [b, zone], makeView(pieces, [], 'Tyler')));
+  });
+  story(sec, 'Declared colour — shaded and outlined, empty or not', (w) => {
+    w.appendChild(zoneComponentEl({ kind: 'zone', id: 'pg-z-color', label: 'Emerald cards', color: '#1a9e54' }, makeView({}, [], 'Tyler')));
+  });
+  story(sec, 'Sorted contents — playing cards line up in the declared sort order', (w) => {
+    const pieces = {};
+    ['9♠', 'A♥', '6♣', 'K♦'].forEach((label, i) => {
+      pieces[`zs${i}`] = nnCard(`zs${i}`, label, 'pg-z-sort');
+    });
+    w.appendChild(zoneComponentEl(
+      { kind: 'zone', id: 'pg-z-sort', label: 'Hand', holds: 'card', sort: ['suitOrder', 'rankOrder'] },
+      makeView(pieces, [], 'Tyler')));
+  });
+  story(sec, 'Private — the owner\'s view (faces show)', (w) => {
+    w.appendChild(zoneComponentEl(nnHandComp, makeView(nnOwnerSummary.pieces, [], 'Tyler', nnOwnerSummary.seats)));
+  });
+  story(sec, 'Private — an opponent\'s view (backs and the count only)', (w) => {
+    w.appendChild(zoneComponentEl(nnHandComp, makeView(nnOpponentSummary.pieces, [], 'Janelle', nnOpponentSummary.seats)));
+  });
+  playground(sec, [
+    { key: 'fan', label: 'fan', options: [['', '— none'], ['vertical', 'vertical'], ['horizontal', 'horizontal']] },
+    { key: 'stack', label: 'stack', options: [['', '— none'], ['vertical', 'vertical — no overlap']] },
+    { key: 'title', label: 'title', options: [['header', 'header (default)'], ['false', 'false — hidden'], ['Reserved', '"Reserved" — on the zone']] },
+    { key: 'color', label: 'color', options: [['', '— undeclared'], ['#cf2e35', 'ruby red'], ['#1a9e54', 'emerald green']] },
+    { key: 'contents', label: 'contents', options: [['0', 'empty'], ['2', '2 cards'], ['5', '5 cards']] },
+  ], (state) => {
+    const b = { kind: 'board', id: 'pg-board-zone', label: 'Zone board', width: 2.8, height: 6.6 };
+    const zone = {
+      kind: 'zone', id: 'pg-zone-live', label: 'Cards', holds: 'card',
+      at: { x: 0.2, y: 0.2, w: 2.4, h: 6 },
+      ...(state.fan ? { fan: state.fan } : {}),
+      ...(state.stack ? { stack: state.stack } : {}),
+      ...(state.title === 'false' ? { title: false } : state.title !== 'header' ? { title: state.title } : {}),
+      ...(state.color ? { color: state.color } : {}),
+    };
+    const pieces = {};
+    const gems = ['sapphire', 'emerald', 'ruby', 'onyx', 'diamond'];
+    for (let i = 0; i < Number(state.contents); i++) {
+      pieces[`pz${i}`] = spCard(`pz${i}`, 2, gems[i % gems.length], i % 3, [['sapphire', 2]], 'pg-zone-live', false);
+    }
+    return boardEl(b, [b, zone], makeView(pieces, [], 'Tyler'));
+  });
+});
+
+// --- Grid -------------------------------------------------------------------
+storySection('Stories — Grid (board)', 'A grid is the celled board (tic-tac-toe\'s): rows × cols of cells, pieces sitting in cells by number. Its states are about occupancy and the ghost overlay — a pending turn\'s piece shows faded, and a piece a pending turn takes away renders exactly once, crossed, at its origin (never solid as well).', (sec) => {
+  story(sec, 'Empty 3×3', (w) => {
+    w.appendChild(gridComponentEl(board, EMPTY_VIEW));
+  });
+  story(sec, 'Pieces on the grid', (w) => {
+    w.appendChild(gridComponentEl(board, makeView(playedPieces, [], 'Tyler')));
+  });
+  story(sec, 'A pending piece — the ghost', (w) => {
+    w.appendChild(gridComponentEl(board, makeView(playedPieces, [tylerTurn], 'Tyler')));
+  });
+  story(sec, 'A pending removal — the piece renders once, crossed', (w) => {
+    w.appendChild(gridComponentEl(board, makeView(playedPieces, [tylerRemoval], 'Tyler')));
+  });
+  playground(sec, [
+    { key: 'size', label: 'size', options: [['3', '3 × 3'], ['4', '4 × 4']] },
+    { key: 'state', label: 'state', options: [['empty', 'empty'], ['pieces', 'pieces'], ['ghost', 'pending ghost']] },
+  ], (state) => {
+    const n = Number(state.size);
+    const g = { kind: 'grid', id: 'pg-grid', label: 'Grid', rows: n, cols: n };
+    const pieces = {};
+    if (state.state !== 'empty') {
+      pieces.g1 = { id: 'g1', label: '✕', kind: 'cross', fromSupply: 'x-supply', location: { component: 'pg-grid', cell: 0 } };
+      pieces.g2 = { id: 'g2', label: '○', kind: 'nought', fromSupply: 'o-supply', location: { component: 'pg-grid', cell: n * n - 1 } };
+    }
+    if (state.state === 'ghost') {
+      const pending = {
+        id: 'pg-pending', actor: 'Tyler', status: 'pending', open: false,
+        prevState: { pieces, components: { 'pg-grid': g, 'x-supply': crossSupply }, markers: {} },
+        actions: [{
+          type: 'piece_spawned', actor: 'Tyler',
+          payload: { fromSupply: 'x-supply', to: { component: 'pg-grid', cell: n + 1 }, pieceId: 'g3' },
+          text: 'Tyler spawned ✕',
+        }],
+      };
+      return gridComponentEl(g, makeView(pieces, [pending], 'Tyler'));
+    }
+    return gridComponentEl(g, makeView(pieces, [], 'Tyler'));
+  });
+});
+
+// --- Board ------------------------------------------------------------------
+storySection('Stories — Board (canvas)', 'A board is the surface other components are placed on, in declared slots (at), inside a zoom/pan viewport. The viewport is the shared board environment — the same fit, wheel zoom, pan and pinch a live table has (try the controls, the wheel, or dragging the background: they work here exactly as there). Frames render behind the slots they surround; card zones hug their cards instead of filling their slots.', (sec) => {
+  story(sec, 'Placed components — zones and supplies in their slots', (w) => {
+    w.appendChild(boardEl(canvasBoard, canvasComps, makeView(canvasPieces, [], 'Tyler')));
+  });
+  story(sec, 'Empty — the surface and its slots, nothing played yet', (w) => {
+    w.appendChild(boardEl(canvasBoard, canvasComps, makeView({}, [], 'Tyler')));
+  });
+  story(sec, 'A ghost on the board — a pending draw waits for the GM', (w) => {
+    const drawTurn = {
+      id: 'pg-draw', actor: 'Tyler', status: 'pending', open: false,
+      prevState: { pieces: canvasPieces, components: { 'deck-1': deckSupply, 'g-slot': canvasSlot, 'g-nobles': canvasNobles }, markers: {} },
+      actions: [{
+        type: 'piece_spawned', actor: 'Tyler',
+        payload: { fromSupply: 'deck-1', to: { component: 'g-slot', x: 0.58, y: 0.1 }, pieceId: 'pg-c9' },
+        text: 'Tyler spawned Tier II · Sapphire → Tier II — slot 1',
+      }],
+    };
+    w.appendChild(boardEl(canvasBoard, canvasComps, makeView(canvasPieces, [drawTurn], 'Tyler')));
+  });
+  playground(sec, [
+    { key: 'contents', label: 'contents', options: [['placed', 'placed components'], ['empty', 'empty'], ['ghost', 'pending ghost']] },
+  ], (state) => {
+    if (state.contents === 'empty') return boardEl(canvasBoard, canvasComps, makeView({}, [], 'Tyler'));
+    if (state.contents === 'ghost') {
+      const drawTurn = {
+        id: 'pg-draw-2', actor: 'Tyler', status: 'pending', open: false,
+        prevState: { pieces: canvasPieces, components: { 'deck-1': deckSupply, 'g-slot': canvasSlot, 'g-nobles': canvasNobles }, markers: {} },
+        actions: [{
+          type: 'piece_spawned', actor: 'Tyler',
+          payload: { fromSupply: 'deck-1', to: { component: 'g-slot', x: 0.58, y: 0.1 }, pieceId: 'pg-c10' },
+          text: 'Tyler spawned Tier II · Sapphire → Tier II — slot 1',
+        }],
+      };
+      return boardEl(canvasBoard, canvasComps, makeView(canvasPieces, [drawTurn], 'Tyler'));
+    }
+    return boardEl(canvasBoard, canvasComps, makeView(canvasPieces, [], 'Tyler'));
+  });
+});
+
+// --- Counter ----------------------------------------------------------------
+storySection('Stories — Counter', 'A counter is a number in the side panel: label, − button, value, + button. It may declare a seat — then its label takes the seat-name rule: the claiming player\'s name in place of the seat\'s, exactly like the prestige counters on a real Splendor table.', (sec) => {
+  story(sec, 'Plain counter', (w) => {
+    const p = panel('Counters');
+    p.appendChild(counterRowEl(goldCounter));
+    w.appendChild(p);
+  });
+  story(sec, 'Seat-owned — unclaimed (the seat label shows)', (w) => {
+    const p = panel('Counters');
+    p.appendChild(counterRowEl(
+      { kind: 'counter', id: 'pg-c1', label: 'P1 Prestige', seat: 'P1', value: 4 },
+      undefined, [{ id: 'P1', label: 'Player 1', username: null }]));
+    w.appendChild(p);
+  });
+  story(sec, 'Seat-owned — claimed (the player\'s name shows)', (w) => {
+    const p = panel('Counters');
+    p.appendChild(counterRowEl(
+      { kind: 'counter', id: 'pg-c2', label: 'P1 Prestige', seat: 'P1', value: 4 },
+      undefined, PG_SEATS));
+    w.appendChild(p);
+  });
+  story(sec, 'Zero and large values', (w) => {
+    const p = panel('Counters');
+    p.appendChild(counterRowEl({ kind: 'counter', id: 'pg-c3', label: 'Tricks', value: 0 }));
+    p.appendChild(counterRowEl({ kind: 'counter', id: 'pg-c4', label: 'Score', value: 97 }));
+    w.appendChild(p);
+  });
+  playground(sec, [
+    { key: 'seat', label: 'seat', options: [['', '— none'], ['P1', 'P1']] },
+    { key: 'claimed', label: 'holder', options: [['yes', 'claimed (Tyler)'], ['no', 'unclaimed']] },
+    { key: 'value', label: 'value', options: [['7', '7'], ['0', '0'], ['42', '42']] },
+  ], (state) => {
+    const p = panel('Counters');
+    const seats = [{ id: 'P1', label: 'Player 1', username: state.claimed === 'yes' ? 'Tyler' : null }];
+    p.appendChild(counterRowEl({
+      kind: 'counter', id: 'pg-counter-live', label: 'P1 Prestige', value: Number(state.value),
+      ...(state.seat ? { seat: state.seat } : {}),
+    }, undefined, seats));
+    return p;
+  });
+});
+
+// --- Readout ----------------------------------------------------------------
+storySection('Stories — Readout', 'A readout is a display tile bound to a marker: its declared label over the marker\'s current value. An unset marker shows a dash — the tile never vanishes. A value naming a seat takes the seat-name rule (the claiming player\'s name); anything else shows as stored.', (sec) => {
+  const ro = { kind: 'readout', id: 'pg-ro', label: 'Trump', marker: 'trump' };
+  story(sec, 'Marker unset — the dash', (w) => {
+    w.appendChild(readoutEl(ro, makeView({}, [], 'Tyler', PG_SEATS, {})));
+  });
+  story(sec, 'Marker set — a text value', (w) => {
+    w.appendChild(readoutEl(ro, makeView({}, [], 'Tyler', PG_SEATS, { trump: 'Hearts' })));
+  });
+  story(sec, 'Marker naming a claimed seat — the player\'s name', (w) => {
+    w.appendChild(readoutEl({ ...ro, id: 'pg-ro-2', label: 'To lead', marker: 'lead' },
+      makeView({}, [], 'Tyler', PG_SEATS, { lead: 'P1' })));
+  });
+  story(sec, 'Marker naming an unclaimed seat — the seat id as stored', (w) => {
+    w.appendChild(readoutEl({ ...ro, id: 'pg-ro-3', label: 'To lead', marker: 'lead' },
+      makeView({}, [], 'Tyler', [{ id: 'P1', label: 'Player 1', username: null }], { lead: 'P1' })));
+  });
+  playground(sec, [
+    { key: 'value', label: 'marker value', options: [['', '— unset'], ['Hearts', '"Hearts"'], ['P2', '"P2" (a seat)']] },
+    { key: 'claimed', label: 'P2 holder', options: [['yes', 'claimed (Sam)'], ['no', 'unclaimed']] },
+  ], (state) => {
+    const seats = [
+      { id: 'P1', label: 'Player 1', username: 'Tyler' },
+      { id: 'P2', label: 'Player 2', username: state.claimed === 'yes' ? 'Sam' : null },
+    ];
+    const markers = state.value ? { lead: state.value } : {};
+    return readoutEl({ kind: 'readout', id: 'pg-ro-live', label: 'To lead', marker: 'lead' },
+      makeView({}, [], 'Tyler', seats, markers));
+  });
+});
+
+// --- Scorecard --------------------------------------------------------------
+storySection('Stories — Scorecard', 'A scorecard is a grid of fillable text cells: the declared rows down the left, one column per seat across the top (claimed seats show their username, unclaimed their label). A row may declare a hint under its label, and a sum row is computed at display time — the state stores no totals. Edits here are local to the fixture, like the Scorecard section above; on a live table a committed cell is a recorded movement.', (sec) => {
+  const rows = [
+    { id: 'ones', label: 'Ones' },
+    { id: 'twos', label: 'Twos' },
+    { id: 'chance', label: 'Chance', hint: 'Any dice — add them all up' },
+    { id: 'total', label: 'Total', sum: true },
+  ];
+  story(sec, 'Blank card — no cells filled', (w) => {
+    w.appendChild(scorecardEl(
+      { kind: 'scorecard', id: 'pg-sc-blank', label: 'Scores', rows, cells: {} },
+      { seats: PG_SEATS }));
+  });
+  story(sec, 'Filled card — hint showing, the Total summed at display time', (w) => {
+    w.appendChild(scorecardEl(
+      { kind: 'scorecard', id: 'pg-sc-filled', label: 'Scores', rows, cells: { ones: { P1: '3' }, chance: { P1: '17', P2: '—' } } },
+      { seats: PG_SEATS }));
+  });
+  playground(sec, [
+    { key: 'claimed', label: 'seats claimed', options: [['both', 'Tyler + Sam'], ['none', 'none']] },
+    { key: 'hint', label: 'row hint', options: [['on', 'declared'], ['off', 'none']] },
+    { key: 'cells', label: 'cells', options: [['filled', 'filled'], ['blank', 'blank']] },
+  ], (state) => {
+    const seats = state.claimed === 'both' ? PG_SEATS
+      : PG_SEATS.map((s) => ({ ...s, username: null }));
+    const cardRows = rows.map((r) => (state.hint === 'off' && r.id === 'chance' ? { id: r.id, label: r.label } : r));
+    const card = {
+      kind: 'scorecard', id: 'pg-sc-live', label: 'Scores', rows: cardRows,
+      cells: state.cells === 'filled' ? { ones: { P1: '3' }, chance: { P1: '17', P2: '—' } } : {},
+    };
+    const el = scorecardEl(card, { seats }, {
+      scorecardCellSet: (c, row, seat, text) => {
+        if (text === '') { if (card.cells[row]) delete card.cells[row][seat]; }
+        else { (card.cells[row] = card.cells[row] || {})[seat] = text; }
+        const walk = (node) => {
+          if (node.dataset && typeof node.dataset.cellKey === 'string') {
+            const [, rowId, seatId] = node.dataset.cellKey.split(':');
+            const rowDef = card.rows.find((r) => r.id === rowId);
+            if (rowDef && rowDef.sum === true) {
+              node.textContent = scorecardSumText(scorecardSum(card, rowId, seatId));
+            }
+          }
+          for (const child of node.children || []) {
+            if (child && typeof child === 'object') walk(child);
+          }
+        };
+        walk(el);
+      },
+    });
+    return el;
+  });
+});
+
+// --- Frame ------------------------------------------------------------------
+storySection('Stories — Frame', 'A frame is a bordered outline around a region of a board — pure display furniture, pointer-transparent, rendered behind the slots it surrounds. Its one optional text: a frame declaring a seat carries that seat\'s identity as a single title on its top border — the claiming player\'s name, falling back to the seat label. No seat declared, no title: the outline alone, exactly as frames have always rendered.', (sec) => {
+  const frameStage = (frame, seats) => {
+    const b = { kind: 'board', id: `pg-board-${frame.id}`, label: 'Frame board', width: 6.4, height: 4.4 };
+    const inner = { kind: 'zone', id: `${frame.id}-inner`, label: 'Inside', title: false, at: { x: 1.2, y: 1.2, w: 4, h: 2 } };
+    return boardEl(b, [b, frame, inner], makeView({}, [], 'Tyler', seats));
+  };
+  story(sec, 'No seat declared — the border alone, no text', (w) => {
+    w.appendChild(frameStage({ kind: 'frame', id: 'pg-f1', label: 'Area', at: { x: 0.2, y: 0.2, w: 6, h: 4 } }, PG_SEATS));
+  });
+  story(sec, 'Seat declared, claimed — the title is the player\'s name', (w) => {
+    w.appendChild(frameStage({ kind: 'frame', id: 'pg-f2', label: 'Area', seat: 'P1', at: { x: 0.2, y: 0.2, w: 6, h: 4 } }, PG_SEATS));
+  });
+  story(sec, 'Seat declared, unclaimed — the title is the seat label', (w) => {
+    w.appendChild(frameStage({ kind: 'frame', id: 'pg-f3', label: 'Area', seat: 'P2', at: { x: 0.2, y: 0.2, w: 6, h: 4 } },
+      [{ id: 'P2', label: 'Player 2', username: null }]));
+  });
+  story(sec, 'Declared colour — the border in that colour', (w) => {
+    w.appendChild(frameStage({ kind: 'frame', id: 'pg-f4', label: 'Area', color: '#2569c4', at: { x: 0.2, y: 0.2, w: 6, h: 4 } }, PG_SEATS));
+  });
+  story(sec, 'Seat + colour — a named, coloured area', (w) => {
+    w.appendChild(frameStage({ kind: 'frame', id: 'pg-f5', label: 'Area', seat: 'P1', color: '#cf2e35', at: { x: 0.2, y: 0.2, w: 6, h: 4 } }, PG_SEATS));
+  });
+  playground(sec, [
+    { key: 'seat', label: 'seat', options: [['', '— none'], ['P1', 'P1'], ['P2', 'P2']] },
+    { key: 'claimed', label: 'holder', options: [['yes', 'claimed'], ['no', 'unclaimed']] },
+    { key: 'color', label: 'color', options: [['', '— undeclared (neutral)'], ['#2569c4', 'sapphire blue'], ['#cf2e35', 'ruby red']] },
+  ], (state) => {
+    const seats = [
+      { id: 'P1', label: 'Player 1', username: state.claimed === 'yes' ? 'Tyler' : null },
+      { id: 'P2', label: 'Player 2', username: state.claimed === 'yes' ? 'Sam' : null },
+    ];
+    const b = { kind: 'board', id: 'pg-board-frame-live', label: 'Frame board', width: 6.4, height: 4.4 };
+    const frame = {
+      kind: 'frame', id: 'pg-frame-live', label: 'Area', at: { x: 0.2, y: 0.2, w: 6, h: 4 },
+      ...(state.seat ? { seat: state.seat } : {}),
+      ...(state.color ? { color: state.color } : {}),
+    };
+    const inner = { kind: 'zone', id: 'pg-frame-live-inner', label: 'Inside', title: false, at: { x: 1.2, y: 1.2, w: 4, h: 2 } };
+    return boardEl(b, [b, frame, inner], makeView({}, [], 'Tyler', seats));
+  });
+});
+
+// --- Dice -------------------------------------------------------------------
+storySection('Stories — Dice', 'A die is a piece whose prototype declares a LIST of faces; the piece shows the face currently up (its face index). Dice live in zones: a zone holding dice offers a Roll control — unless it declares roll: false, when it never does. The live, genuinely-rolling cup is the "Dice — the cup" section above; these are the still states.', (sec) => {
+  const die = (id, face, faces) => ({ id, kind: 'die', label: 'D6', faces: faces || [1, 2, 3, 4, 5, 6], face, fromSupply: 'pg-dice', location: { component: 'pg-dz' } });
+  story(sec, 'Die — first face up', (w) => {
+    w.appendChild(stage(pieceEl(die('pd1', 0))));
+  });
+  story(sec, 'Die — sixth face up', (w) => {
+    w.appendChild(stage(pieceEl(die('pd2', 5))));
+  });
+  story(sec, 'Die — word faces (a custom die declares its own)', (w) => {
+    w.appendChild(stage(pieceEl(die('pd3', 1, ['one', 'two', 'three']))));
+  });
+  story(sec, 'A zone holding dice — the Roll control is offered', (w) => {
+    const pieces = { a: die('pd4', 0), b: die('pd5', 3) };
+    for (const p of Object.values(pieces)) p.location = { component: 'pg-dz-cup' };
+    w.appendChild(zoneComponentEl({ kind: 'zone', id: 'pg-dz-cup', label: 'Dice cup' },
+      makeView(pieces, [], 'Tyler'), { rollDice: () => {} }));
+  });
+  story(sec, 'A held zone (roll: false) — dice present, no Roll control', (w) => {
+    const pieces = { a: die('pd6', 2) };
+    pieces.a.location = { component: 'pg-dz-held' };
+    w.appendChild(zoneComponentEl({ kind: 'zone', id: 'pg-dz-held', label: 'Held dice', roll: false },
+      makeView(pieces, [], 'Tyler'), { rollDice: () => {} }));
+  });
+  playground(sec, [
+    { key: 'count', label: 'dice in the zone', options: [['3', '3'], ['0', '0'], ['1', '1'], ['5', '5']] },
+    { key: 'roll', label: 'roll', options: [['yes', 'offered (default)'], ['no', 'roll: false']] },
+  ], (state) => {
+    const pieces = {};
+    for (let i = 0; i < Number(state.count); i++) {
+      pieces[`pdl${i}`] = { ...die(`pdl${i}`, i % 6), location: { component: 'pg-dz-live' } };
+    }
+    return zoneComponentEl(
+      { kind: 'zone', id: 'pg-dz-live', label: 'Dice zone', ...(state.roll === 'no' ? { roll: false } : {}) },
+      makeView(pieces, [], 'Tyler'), { rollDice: () => {} });
+  });
+});
+
+// The storybook groups lead the Components tab (in a real browser;
+// the DOM shim in the tests has no insertBefore, and there the groups
+// simply stand where they were built — the catalogue below them).
+{
+  const panelEl = tabPanels.components;
+  if (typeof panelEl.insertBefore === 'function' && panelEl.firstChild) {
+    for (let i = storybookSections.length - 1; i >= 0; i--) {
+      panelEl.insertBefore(storybookSections[i], panelEl.firstChild);
+    }
+  }
+}
+
+// Every section is built: mount the boards so they fit their
+// viewports and wire their gestures, exactly as a live table's
+// render does. Hidden tabs' boards defer their fit until shown
+// (showTab re-mounts).
+mountBoards();

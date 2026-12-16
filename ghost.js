@@ -57,6 +57,12 @@ export function foldPendingPieces(prevState, actions) {
       } else if (payload.piece && payload.piece.label) {
         proto = payload.piece;
       }
+      // A spawn INTO a supply is absorbed as stock — the engine creates
+      // no piece, so there is nothing to ghost (the pool's stock is
+      // component state, not a piece). The stack pop above still stands:
+      // the engine drew the prototype too.
+      const destComp = payload.to && payload.to.component ? components[payload.to.component] : null;
+      if (destComp && destComp.kind === 'supply') continue;
       if (!proto || !payload.pieceId || !payload.to) continue;
       pieces[payload.pieceId] = {
         ...proto,
@@ -71,9 +77,16 @@ export function foldPendingPieces(prevState, actions) {
       if (piece && payload.to) piece.location = { ...payload.to };
     } else if (action.type === 'piece_removed') {
       const piece = pieces[payload.pieceId];
-      if (piece && piece.fromSupply && stacks[piece.fromSupply]) {
-        const { id, fromSupply, location, ...proto } = piece;
-        stacks[piece.fromSupply].push(proto);
+      if (piece) {
+        // The piece joins a stack as stock: its named destination when
+        // the removal carries one, else the supply it came from.
+        const stackId = payload.toSupply && stacks[payload.toSupply]
+          ? payload.toSupply
+          : piece.fromSupply && stacks[piece.fromSupply] ? piece.fromSupply : null;
+        if (stackId) {
+          const { id, fromSupply, location, ...proto } = piece;
+          stacks[stackId].push(proto);
+        }
       }
       delete pieces[payload.pieceId];
     }

@@ -113,12 +113,51 @@
 
 export const EVENT_TYPES = new Set([
   'component_added', // { component } — a board, grid, zone, supply, counter or scorecard appears
-  'piece_spawned', //   { fromSupply?, piece?, pieceId?, to } — a piece appears
+  'piece_spawned', //   { fromSupply?, piece?, pieceId?, to } — a piece appears.
+  //                      When `to` names a SUPPLY, no piece appears at all:
+  //                      the drawn item is absorbed straight into that
+  //                      supply's stock (its count rises; a stack supply
+  //                      gains the prototype on top). That is how a token
+  //                      moves pool to pool — out of one supply, into
+  //                      another — as ONE movement: the source counts
+  //                      down, the destination counts up, and the ledger
+  //                      action names both pools, so playback can fly the
+  //                      token between them. No pieceId is recorded (there
+  //                      is no piece), and spawning from a supply into
+  //                      itself is a recorded no-op (drawn and put
+  //                      straight back). Any supply may be a destination —
+  //                      a player's gem pool is the same furniture as the
+  //                      bank's; what a pool-to-pool movement MEANS (a
+  //                      take, a payment) is for the players and the GM.
   'piece_moved', //     { pieceId, to } — engine records "from" into the action
-  'piece_removed', //   { pieceId } — engine records "from" into the action
+  'piece_removed', //   { pieceId, toSupply? } — the piece leaves the table;
+  //                      engine records "from" into the action. Its stock
+  //                      returns to the supply it was spawned from — or,
+  //                      when `toSupply` names another supply, the piece
+  //                      is absorbed into THAT supply's stock instead and
+  //                      the origin keeps the count it lost at spawn: a
+  //                      piece dropped onto a foreign pool joins that
+  //                      pool. `toSupply` naming the piece's own origin
+  //                      is exactly the plain return.
   'counter_changed', // { counterId, delta } or { counterId, value }
   'marker_set', //      { key, value } — generic key/value table marker; the
   //                      engine stores it and NEVER interprets it
+  'zone_privacy_set', // { zone, private } — a zone's privacy designation,
+  //                      changed at runtime: `private` is the new holder
+  //                      (a seat id, or any holder string no seat can
+  //                      claim, e.g. 'dummy' — only the GM sees past it),
+  //                      or null/absent to make the zone PUBLIC. This is
+  //                      the same `private` field a setup declares on a
+  //                      zone (see the redaction section), set by a
+  //                      movement instead of only at setup: the
+  //                      designation lives in state, so snapshots,
+  //                      checkpoints, replay and undo carry it like any
+  //                      other state, and redaction — which always reads
+  //                      the CURRENT designation — follows the flip on
+  //                      every read path the moment it lands. What a
+  //                      flip MEANS (a dummy turned face up after the
+  //                      bidding, a player's revelation) is for the
+  //                      players and the GM, never the engine.
   'annotation', //      { text } — a free-text ruling/note by a username; this
   //                      is how the AI GM records what movements mean
   'seat_claimed', //    { seat, username } — identity bookkeeping only
@@ -153,7 +192,7 @@ export const EVENT_TYPES = new Set([
   //                      and undoes like any other.
 ]);
 
-const COMPONENT_KINDS = new Set(['board', 'grid', 'zone', 'supply', 'counter', 'scorecard']);
+const COMPONENT_KINDS = new Set(['board', 'grid', 'zone', 'supply', 'counter', 'scorecard', 'readout', 'frame']);
 
 // Movement types that physically change the table. On a GM-run table these
 // require the actor to hold a claimed seat (see appendAction and
@@ -165,6 +204,7 @@ export const SEAT_GATED_TYPES = new Set([
   'piece_moved',
   'piece_removed',
   'counter_changed',
+  'zone_privacy_set',
 ]);
 
 // Table configuration, chosen at creation and held on the runtime — it is
@@ -236,6 +276,50 @@ export function validateSetup(setup) {
         errors.push(`component "${comp.id}" declares roll but is a ${comp.kind} — only a zone can declare whether it offers a roll`);
       } else if (typeof comp.roll !== 'boolean') {
         errors.push(`zone "${comp.id}" declares roll ${JSON.stringify(comp.roll)} — it must be true or false (false offers no roll)`);
+      }
+    }
+    // Display declarations, judged in the same pass: `fan` picks a
+    // zone's fan display ("vertical" cascades its cards downward,
+    // "horizontal" cascades them sideways), `stack` picks a zone's
+    // non-overlapping stack display ("vertical" lays its cards one
+    // below another at full size, never overlapping), and
+    // `title` places a zone's title: absent/true shows the header
+    // title, false hides it, and a STRING is the title text shown ON
+    // the zone itself (an in-zone label, no header) — for the one
+    // drop zone whose name must stay visible on a table where every
+    // other title is suppressed. All pure presentation — the engine
+    // stores them verbatim and never acts on them — but a malformed
+    // declaration is a setup bug worth refusing here rather than
+    // mis-rendering silently.
+    if (comp.fan != null) {
+      if (comp.kind !== 'zone') {
+        errors.push(`component "${comp.id}" declares fan but is a ${comp.kind} — only a zone can declare a fan display`);
+      } else if (comp.fan !== 'vertical' && comp.fan !== 'horizontal') {
+        errors.push(`zone "${comp.id}" declares fan ${JSON.stringify(comp.fan)} — the fan displays are "vertical" and "horizontal"`);
+      }
+    }
+    if (comp.stack != null) {
+      if (comp.kind !== 'zone') {
+        errors.push(`component "${comp.id}" declares stack but is a ${comp.kind} — only a zone can declare a stack display`);
+      } else if (comp.stack !== 'vertical') {
+        errors.push(`zone "${comp.id}" declares stack ${JSON.stringify(comp.stack)} — the stack display is "vertical"`);
+      }
+    }
+    if (comp.title != null) {
+      if (comp.kind !== 'zone') {
+        errors.push(`component "${comp.id}" declares title but is a ${comp.kind} — only a zone can place its title`);
+      } else if (typeof comp.title !== 'boolean' && !(typeof comp.title === 'string' && comp.title.length > 0)) {
+        errors.push(`zone "${comp.id}" declares title ${JSON.stringify(comp.title)} — it must be true or false (false hides the title), or a non-empty string (that text shown on the zone itself)`);
+      }
+    }
+    // `displayName` is the friendly name a component DISPLAYS as, on
+    // any kind: the renderer shows it wherever the component's label
+    // is shown, while the stored label (and every generated action
+    // text) keeps the underlying name. Pure presentation, like the
+    // declarations above — but a non-string value is a setup bug.
+    if (comp.displayName != null) {
+      if (typeof comp.displayName !== 'string' || comp.displayName.length === 0) {
+        errors.push(`component "${comp.id}" declares displayName ${JSON.stringify(comp.displayName)} — it must be a non-empty string (the friendly name the component displays as)`);
       }
     }
     if (comp.rollsInto == null) continue;
@@ -423,7 +507,7 @@ function checkLocation(state, loc) {
   }
   const comp = state.components[loc.component];
   if (!comp) return `unknown component "${loc.component}"`;
-  if (comp.kind === 'supply' || comp.kind === 'counter' || comp.kind === 'board' || comp.kind === 'scorecard') {
+  if (comp.kind === 'supply' || comp.kind === 'counter' || comp.kind === 'board' || comp.kind === 'scorecard' || comp.kind === 'readout' || comp.kind === 'frame') {
     return `pieces cannot be placed in a ${comp.kind} ("${comp.id}")`;
   }
   if (comp.kind === 'grid') {
@@ -448,7 +532,22 @@ export function applyEvent(state, event) {
     const c = payload.component;
     if (!c || !c.id) return fail('component_added needs a component with an "id"');
     if (!COMPONENT_KINDS.has(c.kind)) {
-      return fail(`unknown component kind "${c.kind}" (board | grid | zone | supply | counter | scorecard)`);
+      return fail(`unknown component kind "${c.kind}" (board | grid | zone | supply | counter | scorecard | readout | frame)`);
+    }
+    if (c.kind === 'frame') {
+      // A frame is a visual outline around a rectangular region of a
+      // board: pure display furniture, declared with its `at` rect like
+      // any placed component. It holds nothing, carries no text, and no
+      // movement can target it — the renderer draws it behind the slots
+      // it surrounds and lets every pointer event pass through, so play
+      // across it is exactly as before. What a frame MEANS (this band is
+      // one player's area) is read by the humans, never the engine.
+      const at = c.at;
+      if (!at || typeof at !== 'object' ||
+        !Number.isFinite(at.x) || !Number.isFinite(at.y) ||
+        !Number.isFinite(at.w) || !Number.isFinite(at.h) || !(at.w > 0) || !(at.h > 0)) {
+        return fail(`frame "${c.id}" needs an "at" rect with finite numeric x/y and positive w/h (in board units)`);
+      }
     }
     if (c.kind === 'board') {
       // A board is a display surface other components are placed on (each
@@ -495,14 +594,28 @@ export function applyEvent(state, event) {
         if (!c.piece || !c.piece.label) return fail(`supply "${c.id}" needs a "piece" with a "label"`);
         const ferr = facesError(c.piece);
         if (ferr) return fail(`supply "${c.id}": ${ferr}`);
-        if (!Number.isInteger(c.count) || c.count < 1) {
-          return fail(`supply "${c.id}" needs a positive integer "count"`);
+        // Zero is a legal count: a pool a player fills by play (their
+        // own gem pool, say) starts empty and gains stock as items are
+        // spawned into it (see piece_spawned).
+        if (!Number.isInteger(c.count) || c.count < 0) {
+          return fail(`supply "${c.id}" needs a non-negative integer "count"`);
         }
         comp.remaining = c.count;
       }
     }
     if (c.kind === 'counter') {
       comp.value = typeof c.value === 'number' ? c.value : 0;
+    }
+    if (c.kind === 'readout') {
+      // A readout is a display tile bound to a marker: it holds no
+      // pieces and keeps no value of its own — the renderer draws its
+      // label plus the CURRENT value of the marker it names (markers
+      // are ordinary state, written by marker_set), so the tile can
+      // never go stale by itself; keeping the marker current is the
+      // mover's job (in practice the GM's, per the game's brief).
+      if (typeof c.marker !== 'string' || !c.marker) {
+        return fail(`readout "${c.id}" needs a "marker" naming the marker it displays`);
+      }
     }
     if (c.kind === 'scorecard') {
       const rerr = scorecardRowsError(c.id, c.rows);
@@ -538,6 +651,35 @@ export function applyEvent(state, event) {
       proto = payload.piece;
     } else {
       return fail('piece_spawned needs "fromSupply" or a "piece" with a "label"');
+    }
+    // A spawn whose destination is a SUPPLY creates no piece: the drawn
+    // item is absorbed into that supply's stock (pool to pool — see the
+    // vocabulary note on piece_spawned). The draw below still happens,
+    // so the source counts down exactly as for an ordinary spawn.
+    const destComp = payload.to && payload.to.component
+      ? state.components[payload.to.component]
+      : null;
+    if (destComp && destComp.kind === 'supply') {
+      if (fromSupply) {
+        const sup = state.components[fromSupply];
+        if (Array.isArray(sup.pieces)) {
+          sup.pieces.pop();
+          sup.remaining = sup.pieces.length;
+        } else {
+          sup.remaining--;
+        }
+      }
+      if (Array.isArray(destComp.pieces)) {
+        destComp.pieces.push(structuredClone(proto));
+        destComp.remaining = destComp.pieces.length;
+      } else {
+        destComp.remaining++;
+      }
+      state.eventCount++;
+      return {
+        ok: true,
+        text: `${actor} spawned ${proto.label} → ${displayComponentLabel(state, destComp)}`,
+      };
     }
     const locErr = checkLocation(state, payload.to);
     if (locErr) return fail(locErr);
@@ -608,8 +750,31 @@ export function applyEvent(state, event) {
   if (type === 'piece_removed') {
     const piece = state.pieces[payload.pieceId];
     if (!piece) return fail(`unknown piece "${payload.pieceId}"`);
+    // `toSupply`: the piece is absorbed into that supply's stock instead
+    // of returning to its origin (see the vocabulary note). Naming the
+    // piece's own origin is exactly the plain return, so it takes the
+    // ordinary path below.
+    let dest = null;
+    if (typeof payload.toSupply === 'string' && payload.toSupply &&
+      payload.toSupply !== piece.fromSupply) {
+      dest = state.components[payload.toSupply];
+      if (!dest) return fail(`unknown component "${payload.toSupply}"`);
+      if (dest.kind !== 'supply') {
+        return fail(`a removed piece can only be absorbed into a supply ("${payload.toSupply}" is a ${dest.kind})`);
+      }
+    }
     payload.from = piece.location; // enrich
-    if (piece.fromSupply && state.components[piece.fromSupply]) {
+    if (dest) {
+      if (Array.isArray(dest.pieces)) {
+        // Stack supply: the piece joins the stack on top. Its own
+        // fields (minus the runtime bookkeeping) ARE its prototype.
+        const { id, fromSupply, location, ...proto } = piece;
+        dest.pieces.push(proto);
+        dest.remaining = dest.pieces.length;
+      } else {
+        dest.remaining++;
+      }
+    } else if (piece.fromSupply && state.components[piece.fromSupply]) {
       const sup = state.components[piece.fromSupply];
       if (Array.isArray(sup.pieces)) {
         // Stack supply: the piece goes back on top of the stack. Its own
@@ -625,7 +790,9 @@ export function applyEvent(state, event) {
     state.eventCount++;
     return {
       ok: true,
-      text: `${actor} removed ${piece.label} from ${describeLocation(state, payload.from)}`,
+      text: dest
+        ? `${actor} removed ${piece.label} from ${describeLocation(state, payload.from)} into ${displayComponentLabel(state, dest)}`
+        : `${actor} removed ${piece.label} from ${describeLocation(state, payload.from)}`,
     };
   }
 
@@ -778,11 +945,66 @@ export function applyEvent(state, event) {
       return fail('marker_set needs a string "key"');
     }
     if (!('value' in payload)) return fail('marker_set needs a "value"');
+    if (payload.key === 'awaiting' && payload.value !== null && payload.value !== undefined) {
+      // The awaiting marker declares a simultaneous phase (see
+      // awaitingStatus): its value is the set of usernames still to
+      // act, so it must be a clean list — a bare string, a duplicated
+      // name or an empty list would declare a phase nobody can read.
+      // Clearing the phase is value: null.
+      if (!Array.isArray(payload.value)) {
+        return fail('the "awaiting" marker must be a list of usernames (or null to clear the phase)');
+      }
+      if (payload.value.length === 0) {
+        return fail('the "awaiting" marker cannot be an empty list — set it to null to clear the phase');
+      }
+      const seenNames = new Set();
+      for (const name of payload.value) {
+        if (typeof name !== 'string' || !name) {
+          return fail('every name in the "awaiting" list must be a non-empty username');
+        }
+        if (seenNames.has(name)) {
+          return fail(`the "awaiting" list names "${name}" twice — each player is awaited once`);
+        }
+        seenNames.add(name);
+      }
+    }
     state.markers[payload.key] = payload.value;
     state.eventCount++;
     return {
       ok: true,
       text: `${actor} set marker ${payload.key} = ${JSON.stringify(payload.value)}`,
+    };
+  }
+
+  // --- zone_privacy_set -----------------------------------------------------------
+  // A zone's privacy designation, changed at runtime (see the movement
+  // vocabulary note above). Only zones carry a designation — privacy is
+  // a property of an area, not of a supply, counter or board. The new
+  // holder is validated as a non-empty string or null; whether the
+  // holder names a real seat is NOT judged (a holder like 'dummy' names
+  // no seat by design — only the GM sees past it, via canSeeIn).
+  if (type === 'zone_privacy_set') {
+    const comp = state.components[payload.zone];
+    if (!comp) return fail(`unknown component "${payload.zone}"`);
+    if (comp.kind !== 'zone') {
+      return fail(`"${payload.zone}" is a ${comp.kind} — only a zone can be made private or public`);
+    }
+    const holder = payload.private == null ? null : payload.private;
+    if (holder !== null && (typeof holder !== 'string' || !holder)) {
+      return fail('zone_privacy_set needs "private" to be a holder string (a seat id, or a name like "dummy"), or null to make the zone public');
+    }
+    const was = typeof comp.private === 'string' && comp.private ? comp.private : null;
+    payload.was = was; // enrich: the ledger records what the designation was
+    const label = displayComponentLabel(state, comp);
+    if (holder === null) delete comp.private;
+    else comp.private = holder;
+    state.eventCount++;
+    return {
+      ok: true,
+      text:
+        holder === null
+          ? `${actor} made "${label}" public${was ? ` (was private to ${seatDisplayName(state, was)})` : ''}`
+          : `${actor} made "${label}" private to ${seatDisplayName(state, holder)}${was ? ` (was private to ${seatDisplayName(state, was)})` : ' (was public)'}`,
     };
   }
 
@@ -1311,6 +1533,18 @@ export function sealRoll(runtime, input = {}) {
     // The key names something that is not a sealed roll (a reused
     // key — a client bug): fall through and treat the request as new.
   }
+  // PHASE LOCK (see awaitingStatus): once every expected submission
+  // of a simultaneous phase is in, the table accepts only the GM's
+  // writes until the ruling lands — a sealed roll is a player write
+  // (it feeds a draft), so it is refused here exactly as a submission
+  // is. While the phase is still collecting, set members roll for
+  // their drafts as usual.
+  const phase = awaitingStatus(runtime);
+  if (phase && phase.locked) {
+    return fail(
+      'the phase is complete — every expected submission is in and the table is waiting on the GM\'s ruling; no rolls until the GM rules'
+    );
+  }
   const comp = runtime.state.components[input.zone];
   if (!comp) return fail(`unknown component "${input.zone}"`);
   if (comp.kind !== 'zone') {
@@ -1563,12 +1797,28 @@ export function endTurn(runtime, input = {}) {
       (p) => p.actor === input.actor && p.status === 'pending' && p.open
     );
     if (!pending) return { ok: true, closedEntrySeq: null, closedPendingId: null };
-    // Submitting is a movement of play too: while another player's turn is
-    // waiting for the GM, this draft cannot be submitted either (it could
-    // only have been drafted before that turn landed — e.g. play was
-    // passed on mid-draft). The draft itself is kept, untouched.
+    // Submitting is a movement of play too, and takes the same gates
+    // as submitTurnBatch: with a simultaneous phase declared, only a
+    // set member may submit (and a fellow member's waiting turn does
+    // not block — submitting alongside them is the point); without
+    // one, while another player's turn is waiting for the GM, this
+    // draft cannot be submitted either (it could only have been
+    // drafted before that turn landed — e.g. play was passed on
+    // mid-draft). The draft itself is kept, untouched, either way.
+    const phase = awaitingStatus(runtime);
+    if (phase && !phase.declared.includes(input.actor)) {
+      return fail(
+        `a simultaneous phase is running and you are not in it — the GM is waiting on ` +
+          `${phase.remaining.length ? phase.remaining.join(', ') : phase.declared.join(', ')} ` +
+          `(the phase: ${phase.declared.join(', ')})`
+      );
+    }
     const awaiting = runtime.pending.find(
-      (p) => p.status === 'pending' && !p.open && p.actor !== input.actor
+      (p) =>
+        p.status === 'pending' &&
+        !p.open &&
+        p.actor !== input.actor &&
+        !(phase && phase.declared.includes(p.actor))
     );
     if (awaiting) {
       return fail(
@@ -1619,9 +1869,11 @@ export function endTurn(runtime, input = {}) {
 // applied to the batch as a whole): the actor is not the GM (the GM's
 // movements land immediately — there is nothing for the GM to submit);
 // a batch containing seat-gated movements needs the actor to hold a
-// seat; no OTHER player's submitted turn may be waiting on the GM, and
-// the actor may not already have one waiting; and play must have been
-// passed to the actor (the current_turn marker). Idempotent per
+// seat; and then the table's shape decides — with a simultaneous
+// phase declared, set membership is the gate (see awaitingStatus);
+// without one, no OTHER player's submitted turn may be waiting on the
+// GM, the actor may not already have one waiting, and play must have
+// been passed to the actor (the current_turn marker). Idempotent per
 // idempotencyKey: a repeated submission returns the original pendingId.
 // A successful submission also appends a public ledger note —
 // "<actor> submitted a move" (signal 'turn_submitted') — so the rest
@@ -1703,33 +1955,80 @@ export function submitTurnBatch(runtime, input = {}) {
   if (actions.some((a) => SEAT_GATED_TYPES.has(a.type)) && !holdsSeat(runtime.state, actor)) {
     return fail(`"${actor}" holds no seat at this table — claim a seat before moving pieces`);
   }
-  // While a submitted turn is waiting for the GM, play is WITH the GM:
-  // no other player may submit, and the waiting player may not stack a
-  // second turn on top of their own. (The marker alone is not a
-  // sufficient gate — it is data, and a stale or reverted marker must
-  // not open a second front while a ruling is outstanding.)
-  const awaiting = runtime.pending.find(
-    (p) => p.status === 'pending' && !p.open && p.actor !== actor
-  );
-  if (awaiting) {
-    return fail(
-      `${awaiting.actor}'s turn is waiting for GM approval — no submissions until the GM approves or rejects it`
+  // THE SUBMISSION GATES. Two shapes, one per table situation:
+  //
+  // A SIMULTANEOUS PHASE is declared (markers.awaiting names the set
+  // — see awaitingStatus): only a declared player who has not yet
+  // submitted may submit. Other phase members' waiting turns do NOT
+  // block — submitting alongside them is the phase's whole point —
+  // and the current_turn marker is not consulted. A waiting turn from
+  // OUTSIDE the set (a leftover from before the phase, say) still
+  // blocks everyone: one ruling front at a time. When every declared
+  // player has submitted, the phase is LOCKED and this gate refuses
+  // the rest by construction: set members have a turn in already
+  // (the own-turn refusal below, in its phase wording) and everyone
+  // else was never in the set (the membership refusal).
+  //
+  // NO phase declared: the one-at-a-time gates, unchanged — while a
+  // submitted turn is waiting for the GM, play is WITH the GM: no
+  // other player may submit, and the waiting player may not stack a
+  // second turn on top of their own; and play must have been passed
+  // to the actor (the current_turn marker). (The marker alone is not
+  // a sufficient gate — it is data, and a stale or reverted marker
+  // must not open a second front while a ruling is outstanding.)
+  const phase = awaitingStatus(runtime);
+  if (phase) {
+    if (!phase.declared.includes(actor)) {
+      return fail(
+        `a simultaneous phase is running and you are not in it — the GM is waiting on ` +
+          `${phase.remaining.length ? phase.remaining.join(', ') : phase.declared.join(', ')} ` +
+          `(the phase: ${phase.declared.join(', ')})`
+      );
+    }
+    const ownPhase = runtime.pending.find(
+      (p) => p.status === 'pending' && !p.open && p.actor === actor
     );
-  }
-  const own = runtime.pending.find(
-    (p) => p.status === 'pending' && !p.open && p.actor === actor
-  );
-  if (own) {
-    return fail(
-      'your previous turn is still waiting for GM approval — you cannot submit another until the GM approves or rejects it'
+    if (ownPhase) {
+      return fail(
+        'you have already submitted this phase — your turn is waiting for the GM\'s ruling along with the others'
+      );
+    }
+    const outside = runtime.pending.find(
+      (p) =>
+        p.status === 'pending' &&
+        !p.open &&
+        p.actor !== actor &&
+        !phase.declared.includes(p.actor)
     );
-  }
-  const current = runtime.state.markers.current_turn;
-  if (!current) {
-    return fail('the GM has not passed play to anyone yet — no submissions until the GM sets whose turn it is');
-  }
-  if (current !== actor) {
-    return fail(`not your turn — the GM has passed play to ${current}`);
+    if (outside) {
+      return fail(
+        `${outside.actor}'s turn is waiting for GM approval — no submissions until the GM approves or rejects it`
+      );
+    }
+  } else {
+    const awaiting = runtime.pending.find(
+      (p) => p.status === 'pending' && !p.open && p.actor !== actor
+    );
+    if (awaiting) {
+      return fail(
+        `${awaiting.actor}'s turn is waiting for GM approval — no submissions until the GM approves or rejects it`
+      );
+    }
+    const own = runtime.pending.find(
+      (p) => p.status === 'pending' && !p.open && p.actor === actor
+    );
+    if (own) {
+      return fail(
+        'your previous turn is still waiting for GM approval — you cannot submit another until the GM approves or rejects it'
+      );
+    }
+    const current = runtime.state.markers.current_turn;
+    if (!current) {
+      return fail('the GM has not passed play to anyone yet — no submissions until the GM sets whose turn it is');
+    }
+    if (current !== actor) {
+      return fail(`not your turn — the GM has passed play to ${current}`);
+    }
   }
 
   const at = input.at || Date.now();
@@ -1822,6 +2121,19 @@ export function submitTurnBatch(runtime, input = {}) {
 // pending) and stamped with global seqs, and the entry joins the public
 // ledger as a normal closed entry — the per-turn unit everyone can see,
 // verify and replay. Only the table's GM may approve.
+//
+// One re-application subtlety belongs to simultaneous phases: a spawn's
+// generated piece id is assigned when a batch is folded, and two phase
+// submissions are folded against the SAME base state, so both stored
+// batches can claim the same generated id (both "p1"). Approving the
+// first takes the id; approving the second would collide. So the fold
+// below remaps: a spawn whose stored id is already taken (by anything
+// now on the table, including an earlier spawn in this same fold) is
+// folded without its stored id — the fold assigns a fresh one from the
+// live sequence — and the batch's own later references to the old id
+// (piece_moved / piece_removed) are rewritten to follow the piece. In
+// the one-at-a-time flow ids never collide, so nothing is ever
+// rewritten and approvals land exactly as they always have.
 export function approveTurn(runtime, input = {}) {
   const idemKey = input.idempotencyKey || null;
   if (idemKey && runtime.idem[idemKey] && runtime.idem[idemKey].approveTurn != null) {
@@ -1845,10 +2157,38 @@ export function approveTurn(runtime, input = {}) {
 
   const draft = structuredClone(runtime.state);
   const actions = [];
+  const spawnRemap = new Map(); // stored spawn id -> the id it received in this fold
   for (const pa of pending.actions) {
     const action = structuredClone(pa);
     delete action.pendingId;
     action.seq = runtime.nextActionSeq + actions.length;
+    if (
+      action.type === 'piece_spawned' &&
+      action.payload &&
+      action.payload.pieceId &&
+      draft.pieces[action.payload.pieceId]
+    ) {
+      // The stored id is taken on the current table — fold the spawn
+      // without it so the fold assigns a fresh id, and remember the
+      // mapping for this batch's own references below.
+      const storedId = action.payload.pieceId;
+      delete action.payload.pieceId;
+      const res = applyEvent(draft, action);
+      if (!res.ok) {
+        return fail(`cannot approve ${pending.id}: "${pa.type}" no longer applies — ${res.error}`);
+      }
+      action.text = res.text;
+      spawnRemap.set(storedId, action.payload.pieceId);
+      actions.push(action);
+      continue;
+    }
+    if (
+      (action.type === 'piece_moved' || action.type === 'piece_removed') &&
+      action.payload &&
+      spawnRemap.has(action.payload.pieceId)
+    ) {
+      action.payload.pieceId = spawnRemap.get(action.payload.pieceId);
+    }
     const res = applyEvent(draft, action);
     if (!res.ok) {
       return fail(`cannot approve ${pending.id}: "${pa.type}" no longer applies — ${res.error}`);
@@ -1948,20 +2288,28 @@ export function rejectTurn(runtime, input = {}) {
 //      the final-say annotation, and the end of the GM's turn.
 //
 // gmContext is a read like any other: the state summary and the
-// singled-out pending turn pass through the ordinary per-reader
-// redaction, so
+// pending turns pass through the ordinary per-reader redaction, so
 // a non-GM reader's context never names another player's unapproved
 // turn (visiblePending decides, exactly as on the state read).
+//
+// `pendingTurn` remains THE singled-out turn — the earliest submitted
+// one — for the one-at-a-time flow. `pendingTurns` carries EVERY
+// submitted turn awaiting a ruling: in a simultaneous phase several
+// players' turns wait at once, and the GM rules them together (see
+// gmRule's verdicts list). `awaiting` is the phase shape
+// (awaitingStatus): null when no phase is active.
 export function gmContext(runtime, asUser = null) {
-  const awaiting =
-    (runtime.pending || []).find((p) => p.status === 'pending' && !p.open) || null;
-  const pendingTurn =
-    awaiting && visiblePending(runtime, asUser).some((p) => p.id === awaiting.id)
-      ? redactPending(runtime, [awaiting], asUser)[0]
-      : null;
+  const submitted = (runtime.pending || []).filter(
+    (p) => p.status === 'pending' && !p.open
+  );
+  const visible = visiblePending(runtime, asUser);
+  const visibleSubmitted = submitted.filter((p) => visible.some((v) => v.id === p.id));
+  const pendingTurns = redactPending(runtime, visibleSubmitted, asUser);
   return {
     state: summarize(runtime, asUser),
-    pendingTurn,
+    pendingTurn: pendingTurns[0] || null,
+    pendingTurns,
+    awaiting: awaitingStatus(runtime),
     // The version a ruling plan is written against: gmRule refuses any
     // plan whose baseEventCount is not the table's CURRENT eventCount.
     baseEventCount: runtime.state.eventCount,
@@ -2000,7 +2348,9 @@ function restoreRuntimeSnapshot(runtime, snap) {
   runtime.openEntry = runtime.entries.find((e) => e.open) || null;
 }
 
-// gmRule — the plan write (API operation, POST /gm-rule). Input:
+// gmRule — the plan write (API operation, POST /gm-rule). Two shapes:
+//
+// SINGLE (the original): one verdict on one turn —
 //   { actor, pendingId, baseEventCount,
 //     verdict: 'approve' | 'reject' | 'hold',
 //     reason?,            reject: required — recorded in the rejected
@@ -2010,13 +2360,23 @@ function restoreRuntimeSnapshot(runtime, snap) {
 //                         (the note telling the player what to fix);
 //                         for reject it defaults to "GM: Rejected —
 //                         <reason>"
-//     actions?,           approve only: the GM's bookkeeping movements
-//                         (generic movements, the ordinary vocabulary —
-//                         refills, corrections, counter updates, the
-//                         current_turn marker_set that passes play,
-//                         end-of-turn resets), applied in order after
-//                         the approval
+//     actions?,           if any verdict approves: the GM's bookkeeping
+//                         movements (generic movements, the ordinary
+//                         vocabulary — refills, corrections, counter
+//                         updates, the current_turn marker_set that
+//                         passes play, end-of-turn resets, an awaiting
+//                         marker_set that opens the next phase),
+//                         applied in order after the approvals
 //     idempotencyKey?, at? }
+//
+// PHASE (simultaneous rounds): a "verdicts" list instead of
+// pendingId/verdict — one entry per submitted turn, each
+// { pendingId, verdict, reason? } — ruled together in ONE plan: the
+// verdicts apply in list order, then the bookkeeping, the ONE final
+// say (which covers the whole phase), and the end of the GM turn.
+// A plan carries one shape or the other, never both. The result
+// carries a per-turn `verdicts` list either way, plus — for a
+// single-verdict plan — the original top-level fields unchanged.
 //
 // ATOMIC, in the same spirit as submitTurnBatch: the shape is fully
 // validated before anything moves, then the steps run over a full
@@ -2033,9 +2393,10 @@ function restoreRuntimeSnapshot(runtime, snap) {
 // step-by-step flow used — approveTurn / rejectTurn, appendAction for
 // the bookkeeping and the final say, endTurn — in the same order, so
 // the entries read exactly as a ruling always has (the thinking entry,
-// closed by the approval; the approved player entry; the GM's entry of
-// bookkeeping + final say, closed by the end of the GM turn). Nothing
-// is consolidated; playback and every client see no difference.
+// closed by the first approval; each approved player entry in verdict
+// order; the GM's entry of bookkeeping + final say, closed by the end
+// of the GM turn). Nothing is consolidated; playback and every client
+// see no difference.
 //
 // The result carries the post-ruling state summary (as the GM reads
 // it), so the GM verifies end-of-turn resets from the RESPONSE — all
@@ -2052,9 +2413,41 @@ export function gmRule(runtime, input = {}) {
   if (input.actor !== cfg.gmUsername) {
     return fail(`only the GM (${cfg.gmUsername}) can rule on turns at this table`);
   }
-  const verdict = input.verdict;
-  if (verdict !== 'approve' && verdict !== 'reject' && verdict !== 'hold') {
-    return fail('a ruling plan needs a "verdict": "approve", "reject" or "hold"');
+  // Normalise the two plan shapes into one verdicts list.
+  let verdicts;
+  if (input.verdicts != null) {
+    if (input.pendingId != null || input.verdict != null || input.reason != null) {
+      return fail(
+        'a ruling plan carries either a single verdict ("pendingId" + "verdict") or a "verdicts" list — not both'
+      );
+    }
+    if (!Array.isArray(input.verdicts) || input.verdicts.length === 0) {
+      return fail('a ruling plan\'s "verdicts" must be a non-empty list of { pendingId, verdict, reason? }');
+    }
+    verdicts = input.verdicts;
+  } else {
+    if (typeof input.pendingId !== 'string' || !input.pendingId) {
+      return fail('a ruling plan needs a "pendingId" — or a "verdicts" list to rule a whole phase at once');
+    }
+    verdicts = [{ pendingId: input.pendingId, verdict: input.verdict, reason: input.reason }];
+  }
+  const seenIds = new Set();
+  for (const v of verdicts) {
+    if (!v || typeof v.pendingId !== 'string' || !v.pendingId) {
+      return fail('every verdict in a ruling plan needs a "pendingId"');
+    }
+    if (seenIds.has(v.pendingId)) {
+      return fail(`the plan rules on turn "${v.pendingId}" twice — one verdict per turn`);
+    }
+    seenIds.add(v.pendingId);
+    if (v.verdict !== 'approve' && v.verdict !== 'reject' && v.verdict !== 'hold') {
+      return fail('every verdict in a ruling plan must be "approve", "reject" or "hold"');
+    }
+    if (v.verdict === 'reject' && (typeof v.reason !== 'string' || !v.reason.trim())) {
+      return fail(
+        `a rejection needs a "reason" — the player needs to know what to fix (turn "${v.pendingId}")`
+      );
+    }
   }
   if (!Number.isInteger(input.baseEventCount)) {
     return fail('a ruling plan needs "baseEventCount" — the eventCount from the GM context read it was planned against');
@@ -2065,16 +2458,21 @@ export function gmRule(runtime, input = {}) {
         `(eventCount ${input.baseEventCount} → ${runtime.state.eventCount}) — re-read the GM context and re-plan`
     );
   }
-  const pending = (runtime.pending || []).find(
-    (p) => p.id === input.pendingId && p.status === 'pending'
-  );
-  if (!pending) return fail(`no pending turn "${input.pendingId}" awaiting a ruling`);
-  if (pending.open) {
-    return fail(`pending turn "${input.pendingId}" has not been submitted yet — there is nothing to rule on`);
+  const pendings = [];
+  for (const v of verdicts) {
+    const pending = (runtime.pending || []).find(
+      (p) => p.id === v.pendingId && p.status === 'pending'
+    );
+    if (!pending) return fail(`no pending turn "${v.pendingId}" awaiting a ruling`);
+    if (pending.open) {
+      return fail(`pending turn "${v.pendingId}" has not been submitted yet — there is nothing to rule on`);
+    }
+    pendings.push(pending);
   }
   const actions = input.actions == null ? [] : input.actions;
   if (!Array.isArray(actions)) return fail('a ruling plan\'s "actions" must be a list of movements');
-  if (verdict !== 'approve' && actions.length) {
+  const anyApprove = verdicts.some((v) => v.verdict === 'approve');
+  if (!anyApprove && actions.length) {
     return fail('a ruling plan only carries bookkeeping movements with an approval — a rejection or a hold changes nothing on the board');
   }
   for (const a of actions) {
@@ -2086,15 +2484,20 @@ export function gmRule(runtime, input = {}) {
     }
   }
   let say = typeof input.say === 'string' ? input.say.trim() : '';
-  if (verdict === 'reject') {
-    if (typeof input.reason !== 'string' || !input.reason.trim()) {
-      return fail('a rejection needs a "reason" — the player needs to know what to fix');
-    }
-    if (!say) say = `GM: Rejected — ${input.reason.trim()}`;
+  if (!say && verdicts.every((v) => v.verdict === 'reject')) {
+    // The single-rejection default is the historical one, word for
+    // word; a phase of rejections names each player and their reason.
+    say =
+      verdicts.length === 1
+        ? `GM: Rejected — ${verdicts[0].reason.trim()}`
+        : 'GM: Rejected — ' +
+          verdicts
+            .map((v, i) => `${pendings[i].actor}: ${v.reason.trim()}`)
+            .join('; ');
   }
   if (!say) {
     return fail(
-      verdict === 'hold'
+      verdicts.every((v) => v.verdict === 'hold')
         ? 'a hold needs a "say" — the annotation telling the player what to fix'
         : 'an approval needs a "say" — the GM\'s final-say annotation'
     );
@@ -2107,12 +2510,57 @@ export function gmRule(runtime, input = {}) {
     return fail(error);
   };
 
-  let approvedEntrySeq = null;
-  let rejectedPendingId = null;
-  if (verdict === 'approve') {
-    const ap = approveTurn(runtime, { actor: input.actor, pendingId: pending.id, at });
-    if (!ap.ok) return rollback(ap.error);
-    approvedEntrySeq = ap.approvedEntrySeq;
+  const results = [];
+  for (let i = 0; i < verdicts.length; i++) {
+    const v = verdicts[i];
+    const pending = pendings[i];
+    if (v.verdict === 'approve') {
+      const ap = approveTurn(runtime, { actor: input.actor, pendingId: pending.id, at });
+      if (!ap.ok) {
+        return rollback(
+          `the ruling was NOT applied — approving ${pending.actor}'s turn ("${pending.id}") failed: ${ap.error}`
+        );
+      }
+      results.push({
+        pendingId: pending.id,
+        actor: pending.actor,
+        verdict: 'approve',
+        approvedEntrySeq: ap.approvedEntrySeq,
+        rejectedPendingId: null,
+      });
+    } else if (v.verdict === 'reject') {
+      const rj = rejectTurn(runtime, {
+        actor: input.actor,
+        pendingId: pending.id,
+        text: v.reason.trim(),
+        at,
+      });
+      if (!rj.ok) {
+        return rollback(
+          `the ruling was NOT applied — rejecting ${pending.actor}'s turn ("${pending.id}") failed: ${rj.error}`
+        );
+      }
+      results.push({
+        pendingId: pending.id,
+        actor: pending.actor,
+        verdict: 'reject',
+        approvedEntrySeq: null,
+        rejectedPendingId: rj.rejectedPendingId,
+      });
+    } else {
+      // hold: the pending entry itself is untouched — the say below is
+      // the whole ruling for it (the player reads what to fix; the
+      // turn stays pending).
+      results.push({
+        pendingId: pending.id,
+        actor: pending.actor,
+        verdict: 'hold',
+        approvedEntrySeq: null,
+        rejectedPendingId: null,
+      });
+    }
+  }
+  if (anyApprove) {
     for (let i = 0; i < actions.length; i++) {
       const a = actions[i];
       const r = appendAction(runtime, {
@@ -2128,18 +2576,7 @@ export function gmRule(runtime, input = {}) {
         );
       }
     }
-  } else if (verdict === 'reject') {
-    const rj = rejectTurn(runtime, {
-      actor: input.actor,
-      pendingId: pending.id,
-      text: input.reason.trim(),
-      at,
-    });
-    if (!rj.ok) return rollback(rj.error);
-    rejectedPendingId = rj.rejectedPendingId;
   }
-  // hold: the pending entry itself is untouched — the say below is the
-  // whole ruling (the player reads what to fix; the turn stays pending).
   const sayRes = appendAction(runtime, {
     type: 'annotation',
     actor: input.actor,
@@ -2150,11 +2587,13 @@ export function gmRule(runtime, input = {}) {
   const et = endTurn(runtime, { actor: input.actor, at });
   if (!et.ok) return rollback(`the ruling was NOT applied — ending the GM turn failed: ${et.error}`);
 
+  const single = verdicts.length === 1;
   const rec = {
-    verdict,
-    pendingId: pending.id,
-    approvedEntrySeq,
-    rejectedPendingId,
+    verdict: single ? verdicts[0].verdict : 'multi',
+    pendingId: single ? verdicts[0].pendingId : null,
+    verdicts: results,
+    approvedEntrySeq: single ? results[0].approvedEntrySeq : null,
+    rejectedPendingId: single ? results[0].rejectedPendingId : null,
     closedEntrySeq: et.closedEntrySeq,
     eventCount: runtime.state.eventCount,
   };
@@ -2473,6 +2912,79 @@ export function pendingTurnCount(runtime) {
   return (runtime.pending || []).filter((p) => p.status === 'pending' && !p.open).length;
 }
 
+// ---------------------------------------------------------------------------
+// Simultaneous phases — the awaiting set (Tyler, 15 Dec 2026)
+// ---------------------------------------------------------------------------
+// Rounds don't always alternate one player then the other: in a
+// simultaneous phase (Ninety-nine's bidding is the motivating case)
+// EVERY player in a set acts at the same time, in secret, in any
+// order. The generalisation is small and the engine learns NOTHING
+// game-specific:
+//
+//   - The GM DECLARES the phase with an ordinary marker_set movement:
+//     markers.awaiting = ["Tyler", "Matt"] — the usernames still to
+//     act. The marker is data, set and cleared by the GM exactly like
+//     current_turn (in a ruling plan's bookkeeping, typically), and
+//     what a phase MEANS is the brief's business, never the engine's.
+//   - Who still owes a submission is DERIVED, never stored: the
+//     declared set minus the players holding a submitted (closed,
+//     still-pending) turn. A submission "crosses its player off" by
+//     existing; an approval or rejection un-crosses them the same
+//     derived way (a rejected phase turn can simply be resubmitted),
+//     and the GM manages the set itself from there — approve the
+//     phase and clear or re-set the marker in the same plan, exactly
+//     as the GM manages current_turn today.
+//   - While a phase is declared, the submission gates change (see
+//     submitTurnBatch): ONLY a declared player who has not yet
+//     submitted may submit — other phase members' waiting turns do
+//     NOT block them (that is the whole point), and the current_turn
+//     marker is not consulted.
+//   - PHASE LOCK: when the derived remainder is empty — every
+//     expected submission is in — the ONLY writes that can land are
+//     the GM's (the ruling plan above all). Player submissions are
+//     refused (everyone in the set has one in; everyone else was
+//     never in it) and even a player's sealed rolls are refused, so
+//     nothing can move in the gap between "everyone has submitted"
+//     and "the GM has ruled".
+//
+// A declared set is an array of usernames; anything else in the
+// marker (absent, null, a non-array, an empty array) means NO phase
+// is active and every flow behaves exactly as it did before phases
+// existed. Duplicate names collapse; order is the declaration's.
+
+// The declared awaiting set for a state: an array of usernames, or
+// null when no phase is active.
+export function declaredAwaiting(state) {
+  const raw = state && state.markers ? state.markers.awaiting : null;
+  if (!Array.isArray(raw)) return null;
+  const out = [];
+  for (const name of raw) {
+    if (typeof name === 'string' && name && !out.includes(name)) out.push(name);
+  }
+  return out.length ? out : null;
+}
+
+// The phase's live shape: who was declared, who has submitted, who
+// is still to act, and whether the phase is complete (locked). Null
+// when no phase is active.
+export function awaitingStatus(runtime) {
+  const declared = declaredAwaiting(runtime.state);
+  if (!declared) return null;
+  const submitted = [];
+  for (const p of runtime.pending || []) {
+    if (
+      p.status === 'pending' &&
+      !p.open &&
+      declared.includes(p.actor) &&
+      !submitted.includes(p.actor)
+    ) {
+      submitted.push(p.actor);
+    }
+  }
+  const remaining = declared.filter((n) => !submitted.includes(n));
+  return { declared, submitted, remaining, locked: remaining.length === 0 };
+}
+
 // The state summary the front end renders from: the stored current state,
 // plus ledger bookkeeping (entry count, which entry is open). `asUser` is
 // the requesting username: on a GM table the summary also carries the table
@@ -2486,7 +2998,20 @@ export function pendingTurnCount(runtime) {
 // ---------------------------------------------------------------------------
 // A zone component may declare `private: '<seatId>'` (config data, like
 // `holds`): the area belongs to that seat, and what sits in it is hidden
-// information. Every read personalised by reader (?as=) redacts through
+// information. The designation is not fixed at setup: the
+// zone_privacy_set movement changes it at runtime (a dummy's hand dealt
+// face down and flipped face up after the bidding; a player's hand
+// flipped public as a revelation). THE RULE, on every read: redaction
+// follows the zone's CURRENT designation — for the live state and for
+// historical ledger/pending entries alike. The helpers below have
+// always read the designations from the current state (privateAreas is
+// never read from a snapshot), so a flip applies to history the moment
+// it lands: flipping a zone public makes its recorded past readable
+// too (the cards are known now — a reveal means a reveal), and
+// flipping one private re-hides that past. Snapshots still carry the
+// designation as it stood when they were taken — that field is part of
+// the recorded state — but it never governs what a reader may see;
+// only the current designation does. Every read personalised by reader (?as=) redacts through
 // the helpers below: pieces inside a private area are returned IN FULL
 // only to (a) the player holding that seat and (b) the table's GM.
 // Every other reader — including anonymous — receives a stub carrying
@@ -2544,12 +3069,12 @@ export function hiddenStub(piece) {
 }
 
 // A pieces map with every piece hidden from this reader stubbed. Which
-// zones are private is read from the CURRENT state (designations are
-// setup data and never change; a history snapshot taken before the
-// components existed — the setup entry's prevState — still redacts by
-// them), while piece locations and seat holders are read from `state`,
-// the snapshot the pieces belong to. Returns the input unchanged when
-// nothing needs hiding.
+// zones are private is read from the CURRENT state — the designation
+// rule above: a zone_privacy_set flip re-governs even a history
+// snapshot taken before the components existed (the setup entry's
+// prevState) — while piece locations and seat holders are read from
+// `state`, the snapshot the pieces belong to. Returns the input
+// unchanged when nothing needs hiding.
 export function redactPieces(runtime, pieces, asUser, state = runtime.state) {
   const areas = privateAreas(runtime.state);
   if (!areas.size) return pieces;
@@ -2738,6 +3263,12 @@ export function summarize(runtime, asUser = null) {
     lastActivityAt,
     pending: redactPending(runtime, visiblePending(runtime, asUser), asUser),
     pendingCount: pendingTurnCount(runtime),
+    // The simultaneous-phase shape (see awaitingStatus): who the GM
+    // declared, who has submitted, who is still to act, and whether
+    // the phase is complete. Null when no phase is active. Public
+    // bookkeeping like the pending count — usernames only, never the
+    // contents of anyone's turn.
+    awaiting: awaitingStatus(runtime),
     // Present ONLY for a reader entitled to see them (the roller, the
     // GM) — see visibleSealedRolls. Absent otherwise, by design.
     ...(sealed !== undefined ? { sealedRolls: sealed } : {}),
@@ -2780,6 +3311,10 @@ export function stampFromSummary(summary, pendingVersion) {
     players,
     playerCount: players.length,
     currentTurn: summary.markers ? (summary.markers.current_turn ?? null) : null,
+    // The phase's still-to-act list (public usernames, like
+    // currentTurn) — an empty list means a declared phase whose
+    // submissions are all in; null means no phase is active.
+    awaiting: summary.awaiting ? [...summary.awaiting.remaining] : null,
     openEntry: summary.ledger ? summary.ledger.openEntry : null,
     pendingCount: summary.pendingCount || 0,
     pendingVersion: pendingVersion || 0,

@@ -81,6 +81,7 @@ export function shouldPollOnReturn(nowMs, lastPollAtMs) {
 //   gmUsername,      // the GM's username (GM tables)
 //   username,        // the viewer's username ('' if none committed)
 //   currentTurn,     // markers.current_turn, opaque — may be undefined
+//   awaiting,        // the phase shape (summary.awaiting) or null
 //   awaitingApproval // the viewer has a SUBMITTED turn waiting on the GM
 // }
 export function pollIntervalMs(view) {
@@ -88,6 +89,12 @@ export function pollIntervalMs(view) {
   if (!view.username) return FAST_POLL_MS; // anonymous reader: no situation to derive
   if (view.username === view.gmUsername) return FAST_POLL_MS; // the GM waits on submissions
   if (view.awaitingApproval) return FAST_POLL_MS; // I wait on the GM's ruling
+  // A phase I still owe a submission to: fellow members' submissions
+  // (and the GM's closing ruling) are news I am waiting on, even if
+  // the turn marker happens to name me — never the slow cadence.
+  if (view.awaiting && view.awaiting.remaining && view.awaiting.remaining.includes(view.username)) {
+    return FAST_POLL_MS;
+  }
   if (view.currentTurn === view.username) return SLOW_POLL_MS; // my turn: nothing public can change under me
   return FAST_POLL_MS; // someone else's turn: I am waiting on them (and the GM)
 }

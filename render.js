@@ -15,6 +15,8 @@
 //
 // Pure DOM building only — no fetch, no state of its own.
 
+import { entryTimeLabel } from './timefmt.js';
+
 const NOOP = () => {};
 const DEFAULT_ENV = {
   isPicked: () => false, // (drag) -> bool: is this piece/supply picked up?
@@ -133,6 +135,38 @@ export function lightTint(hex, ratio = 0.15) {
   return `rgb(${mix((n >> 16) & 255)}, ${mix((n >> 8) & 255)}, ${mix(n & 255)})`;
 }
 
+// ---------------------------------------------------------------------------
+// Pool colour — a supply or zone may DECLARE the colour it stands for
+// (`color` on the component itself, and nowhere else). The rendered
+// pool then shades itself with a light tint of that colour and
+// outlines itself in the full colour, so the pool reads as that
+// colour even while it stands EMPTY — an empty pool with no pieces in
+// it still has to say which colour it is. The declaration is the ONLY
+// input (Tyler, 16 Dec 2026: the colour programming must not try to
+// be smart — no inferring a pool's colour from its prototype or its
+// contents): a component with no declared colour gets NO tint, and
+// this is deliberately NOT the pieceColor hash fallback either — an
+// undeclared pool gets no tint, never a guessed one.
+// ---------------------------------------------------------------------------
+export function poolColorOf(comp) {
+  if (!comp) return null;
+  if (typeof comp.color === 'string' && comp.color) return comp.color;
+  return null;
+}
+
+// Stamp the pool tint onto a rendered supply/zone element: the
+// `pool-tinted` class plus the two custom properties the CSS reads
+// (--pool-color for the outline, --pool-tint for the background wash).
+function applyPoolTint(el, comp) {
+  const color = poolColorOf(comp);
+  if (!color) return;
+  const tint = lightTint(color);
+  if (!tint) return;
+  el.classList.add('pool-tinted');
+  el.style.setProperty('--pool-color', color);
+  el.style.setProperty('--pool-tint', tint);
+}
+
 function pipEl(entry) {
   const pip = document.createElement('span');
   pip.className = 'pip';
@@ -158,6 +192,17 @@ function pipEl(entry) {
 // is card-shaped, the declared image when there is one, else the label
 // glyph as text (the original rendering).
 // ---------------------------------------------------------------------------
+// Display names — a component may declare a friendly DISPLAY name
+// (`displayName`), separate from its underlying label: wherever a
+// label is shown, the display name is what shows ("Player 1 — Diamond
+// pool" displays as "Diamonds"). The underlying label never changes
+// and stays the component's name everywhere internal — ids, generated
+// action text, the GM's reading — and the display name is used
+// verbatim: it is a complete friendly name, so no seat substitution
+// runs inside it. A component with no displayName shows its label,
+// with the seat substitution below.
+// ---------------------------------------------------------------------------
+
 // Seat-owned components — a component may declare which seat it belongs
 // to, as config data: `seat: '<seatId>'` is the general declaration,
 // and a private player area's `private: '<seatId>'` names its owning
@@ -186,6 +231,7 @@ function escapeRegExp(s) {
 }
 
 export function componentDisplayLabel(comp, seats) {
+  if (comp && typeof comp.displayName === 'string' && comp.displayName) return comp.displayName;
   const label = comp ? comp.label || comp.id : '';
   const seatId = seatOfComponent(comp);
   if (!seatId || !seats) return label;
@@ -488,18 +534,35 @@ export function ghostLegend(ghostView) {
   };
 }
 
-// A supply row: label with the remaining count, plus the template piece
-// while any remain. Dropping a piece that came from this supply onto the
-// row returns it (env.supplyDrop decides).
-export function supplyRowEl(supply, env) {
+// A supply row: the supply's display name (its declared `displayName`,
+// or its label with the seat substitution — componentDisplayLabel),
+// then its STOCK, presented where the template piece renders: a bold
+// "Nx" beside the template while any remain, a bold "Empty" when none
+// do. (The "— N left" wording is gone: the count rides with the
+// entity's own image, so the row reads "Diamonds · 2x ◆" — or
+// "Diamonds · Empty" — at a glance, in the supplies panel and in board
+// slots alike. Stack supplies — decks — take the same presentation:
+// their friendly label, the count, and the deck's back as the
+// template.) Dropping a piece that came from this supply onto the row
+// returns it (env.supplyDrop decides).
+export function supplyRowEl(supply, env, seats) {
   const e = envWith(env);
   const row = document.createElement('div');
   row.className = 'supply';
+  row.dataset.supplyId = supply.id; // turn playback locates the pool by id (web/app.js)
+  applyPoolTint(row, supply);
   const label = document.createElement('span');
   label.className = 'supply-label';
-  label.textContent = `${supply.label} — ${supply.remaining} left`;
+  label.textContent = componentDisplayLabel(supply, seats);
   row.appendChild(label);
-  if (supply.remaining > 0) row.appendChild(supplyPieceEl(supply, e));
+  const stock = document.createElement('span');
+  stock.className = 'supply-stock';
+  const count = document.createElement('strong');
+  count.className = 'supply-count';
+  count.textContent = supply.remaining > 0 ? `${supply.remaining}x` : 'Empty';
+  stock.appendChild(count);
+  if (supply.remaining > 0) stock.appendChild(supplyPieceEl(supply, e));
+  row.appendChild(stock);
   const onDrop = e.supplyDrop(supply);
   if (onDrop) {
     e.wireDrop(row, onDrop);
@@ -582,6 +645,51 @@ export function tightCardLayout(count, maxW) {
   }
   const width = Math.min(limit, CARD_PAD * 2 + CARD_W + (n - 1) * step);
   return { count: n, step, width, height: CARD_PAD * 2 + CARD_H };
+}
+
+// The vertical fan — the column counterpart of tightCardLayout, for a
+// zone that declares `fan: 'vertical'`: its cards cascade DOWNWARD,
+// each overlapping the one above it, with the lower (later) card
+// stacked on top of the higher one, so every card's top strip — its
+// colour and its points, which live in the card face's top row — stays
+// visible. At full spread the step shows the whole top strip with room
+// to spare; when the column would outgrow its declared maximum height
+// the step shrinks toward FAN_MIN_STEP, and past that the frame holds
+// the slot's height and the lowest cards clip. The cascade itself is
+// always one card plus padding wide; the frame a board slot renders
+// around it fills the slot in both dimensions instead (see
+// zoneComponentEl), with the cascade centred inside it, so a fan
+// zone's box always matches its slot — and the column above/below it.
+export const FAN_STEP_FULL = 40; // shows a card's full top strip (24px) + its padding
+export const FAN_MIN_STEP = 24; // narrowest cascade step before cards clip
+export function tightCardColumnLayout(count, maxH) {
+  const width = CARD_PAD * 2 + CARD_W;
+  if (count <= 0) return { count: 0, step: FAN_STEP_FULL, width, height: CARD_PAD * 2 + CARD_H };
+  const full = CARD_PAD * 2 + CARD_H + (count - 1) * FAN_STEP_FULL;
+  const limit = Number.isFinite(maxH) && maxH > 0 ? maxH : Infinity;
+  if (full <= limit) return { count, step: FAN_STEP_FULL, width, height: full };
+  const step = Math.max(FAN_MIN_STEP,
+    Math.floor((limit - CARD_PAD * 2 - CARD_H) / Math.max(1, count - 1)));
+  return { count, step, width, height: Math.min(full, limit) };
+}
+
+// The vertical stack — the non-overlapping counterpart of the fans,
+// for a zone that declares `stack: 'vertical'`: its cards sit one
+// below another at FULL card size with a card gap between them, so
+// every card is wholly visible — nothing overlaps, ever. The step
+// therefore never shrinks (a fan trades visibility for fit; a stack
+// refuses the trade): a stack taller than its frame simply clips at
+// the frame's bottom edge, the frame being the slot's full size like
+// the fans'. The layout reports the stack's own full height so a
+// caller can judge whether a given count fits a given frame.
+export const STACK_STEP = CARD_H + CARD_GAP; // one full card + the gap below it
+export function cardStackLayout(count) {
+  const width = CARD_PAD * 2 + CARD_W;
+  if (count <= 0) return { count: 0, step: STACK_STEP, width, height: CARD_PAD * 2 + CARD_H };
+  return {
+    count, step: STACK_STEP, width,
+    height: CARD_PAD * 2 + count * CARD_H + (count - 1) * CARD_GAP,
+  };
 }
 
 // A piece sits at a placed spot in a zone only when its location carries
@@ -669,6 +777,36 @@ export function sortedPieces(pieces, spec) {
     .map(({ piece }) => piece);
 }
 
+// ---------------------------------------------------------------------------
+// The stacked playing-card fan — off a board, a zone whose flowing
+// pieces are ALL playing cards (a hand, in Ninety-nine terms) used to
+// lay them out at full card size in the wrapping grid: a 12-card hand
+// is four rows of 86×116 cards, and because a stacked zone's frame is
+// a fixed 220px tall, the lower rows spilled out of the frame over
+// the NEXT zone's title (Tyler's phone screenshot, 15 Dec 2026: the
+// "Dummy — hand" and "Player 2 — hand" labels sat across card rows,
+// and the cards were simply too big on mobile). Such a zone now fans
+// its cards instead — overlapping rows in the spirit of the tight
+// on-board fan — and the frame grows with its rows, so a label can
+// never sit across cards again. The fan's geometry lives in style.css
+// (.card-fan): full-size cards overlapping on desktop, smaller cards
+// under the mobile breakpoint.
+//
+// "Playing card" here means the rendered look, nothing more: a piece
+// qualifies when fillPiece would draw it as a playing-card face
+// (isPlayingCardData) or as a face-down card back (a hidden stub —
+// the server redacts identity, but the stub's drawn form IS a card
+// back, at card size). Splendor's development cards (isCardData) do
+// NOT qualify — their text must stay readable at full size — and
+// neither does any other piece; a zone holding anything else, or any
+// piece carrying its own in-zone position, keeps the grid rendering
+// exactly as before.
+// ---------------------------------------------------------------------------
+
+export function isPlayingCardLook(x) {
+  return !!x && (x.hidden === true || isPlayingCardData(x));
+}
+
 // The Roll control: any zone that currently holds at least one die
 // offers to roll them all (the dice-cup pattern — a cup is an ordinary
 // zone; setups declare the zone, this control is what rolling means) —
@@ -709,16 +847,184 @@ export function zoneComponentEl(comp, view, env, opts) {
   const e = envWith(env);
   const wrap = document.createElement('div');
   wrap.className = 'zone-wrap';
+  const pieces = view.piecesAt(comp.id);
+  // A zone declares where its title goes (pure display data): absent
+  // or true — the header row above the zone; `title: false` — nowhere,
+  // the header doesn't render at all; a STRING — that text ON the zone
+  // itself, as an in-zone label with still no header, for the drop
+  // zone whose name must stay visible on a table where every other
+  // title is suppressed. The dice exception is the header's in every
+  // case: a zone holding dice keeps a header carrying only its Roll
+  // control, the button's home (see addRollControl).
+  const titleOnZone = typeof comp.title === 'string' && comp.title ? comp.title : null;
+  const titleHidden = comp.title === false || !!titleOnZone;
   const title = document.createElement('div');
   title.className = 'component-title';
-  wrap.appendChild(title);
+  if (!titleHidden) title.textContent = zoneTitleText(comp, pieces, view && view.seats);
+  if (!titleHidden || (comp.roll !== false && pieces.some(isDieData))) wrap.appendChild(title);
   const zone = document.createElement('div');
   zone.className = 'zone';
-  const pieces = view.piecesAt(comp.id);
-  title.textContent = zoneTitleText(comp, pieces, view && view.seats);
+  applyPoolTint(zone, comp);
+  // The in-zone label: a small tag inside the zone's own border at its
+  // top. The layout branches below reserve INLABEL_H of vertical room
+  // for it (the flow grid via the .has-inlabel CSS), so it never sits
+  // on top of the zone's pieces.
+  const INLABEL_H = 20;
+  const inlabelH = titleOnZone ? INLABEL_H : 0;
+  if (titleOnZone) {
+    zone.classList.add('has-inlabel');
+    const lab = document.createElement('div');
+    lab.className = 'zone-inlabel';
+    lab.textContent = titleOnZone;
+    zone.appendChild(lab);
+  }
   const ghosts = view.ghostsAt(comp.id);
   const removed = view.removedAt(comp.id);
   const allItems = [...pieces, ...ghosts.map((g) => g.piece), ...removed.map((g) => g.piece)];
+  if (opts && opts.slot && comp.fan === 'vertical' &&
+    !(pieces.length > 0 && pieces.every((p) => hasZonePosition(p)))) {
+    // Vertical fan (board only, declared with `fan: 'vertical'`): the
+    // column counterpart of the tight frame below — the zone's cards
+    // cascade downward at one-card width, each lower (later) card
+    // stacked over the one above it, so every card's top strip (its
+    // colour and points) stays visible. The frame fills its slot in
+    // BOTH dimensions at all times — empty, partly filled or full —
+    // so the zone's box always matches its slot exactly (a supply in
+    // the slot above fills it too, and a column's pool and drop zone
+    // must read as one width); the one-card-wide cascade centres
+    // itself inside the frame and lays out with the column layout's
+    // step math, capped and clipped at the slot's height.
+    // The declaration ALONE drives this branch: it is the setup's
+    // configuration for the zone, never re-inferred from the zone's
+    // `holds` or its current contents — a fan declared on a zone that
+    // doesn't read as a card zone still fans (an earlier gate also
+    // required isCardZone, which silently dropped the fan — and
+    // piled the cards sideways — whenever the contents didn't match).
+    // Pieces carrying their own in-zone position are exempt (the guard
+    // above hands the zone to the generic path, which keeps their
+    // spots exactly); a fan zone's pieces arrive spotless in practice.
+    // Ghosts follow the horizontal fan's rule: pending pieces extend
+    // the cascade, removed ghosts overlay the card they take away.
+    zone.classList.add('zone-tight');
+    zone.classList.add('zone-fan-vertical');
+    const layout = tightCardColumnLayout(pieces.length + ghosts.length, opts.slot.h);
+    zone.style.width = `${opts.slot.w}px`;
+    zone.style.height = `${opts.slot.h}px`;
+    const cardLeft = Math.max(CARD_PAD, Math.round((opts.slot.w - CARD_W) / 2));
+    const place = (el, idx) => {
+      el.style.left = `${cardLeft}px`;
+      el.style.top = `${CARD_PAD + inlabelH + idx * layout.step}px`;
+      zone.appendChild(el);
+    };
+    const fanned = sortedPieces(pieces, comp.sort);
+    const indexById = new Map(fanned.map((p, i) => [p.id, i]));
+    fanned.forEach((piece, i) => place(pieceEl(piece, e), i));
+    let next = pieces.length;
+    for (const ghost of ghosts) place(ghostPieceEl(ghost), next++);
+    for (const ghost of removed) {
+      place(ghostPieceEl(ghost, true), indexById.has(ghost.piece.id) ? indexById.get(ghost.piece.id) : next++);
+    }
+    const onDrop = e.zoneDrop(comp, zone);
+    if (onDrop) {
+      e.wireDrop(zone, onDrop);
+      registerDropTarget(zone, onDrop);
+    }
+    wrap.appendChild(zone);
+    addRollControl(title, comp, pieces, e);
+    return wrap;
+  }
+  if (opts && opts.slot && comp.fan === 'horizontal' &&
+    !(pieces.length > 0 && pieces.every((p) => hasZonePosition(p)))) {
+    // Horizontal fan (board only, declared with `fan: 'horizontal'`):
+    // the row counterpart of the vertical fan above — the zone's cards
+    // cascade SIDEWAYS from the top of the frame, each later card
+    // stacked over the one before it, so every card's left strip — its
+    // points, which live in the card face's top-left — stays visible.
+    // The frame fills its slot in BOTH dimensions at all times, the
+    // same rule as the vertical fan: a zone can therefore hold a tall
+    // strip's full height with its cards resting at the top (a wide
+    // reserved strip, say), instead of collapsing to the tight frame's
+    // content height. The step math is the tight frame's
+    // (tightCardLayout): cards sit side by side at full spread while
+    // they fit the slot's width, then the step shrinks toward
+    // CARD_MIN_STEP, then cards clip at the slot's edge. The
+    // declaration ALONE drives this branch, exactly like the vertical
+    // fan — `holds`/contents are never re-checked — and pieces
+    // carrying their own in-zone position are exempt (the guard
+    // above). Ghosts follow the tight fan's rule: pending pieces
+    // extend the row, removed ghosts overlay the card they take away.
+    zone.classList.add('zone-tight');
+    zone.classList.add('zone-fan-horizontal');
+    const layout = tightCardLayout(pieces.length + ghosts.length, opts.slot.w);
+    zone.style.width = `${opts.slot.w}px`;
+    zone.style.height = `${opts.slot.h}px`;
+    const place = (el, idx) => {
+      el.style.left = `${CARD_PAD + idx * layout.step}px`;
+      el.style.top = `${CARD_PAD + inlabelH}px`;
+      zone.appendChild(el);
+    };
+    const fanned = sortedPieces(pieces, comp.sort);
+    const indexById = new Map(fanned.map((p, i) => [p.id, i]));
+    fanned.forEach((piece, i) => place(pieceEl(piece, e), i));
+    let next = pieces.length;
+    for (const ghost of ghosts) place(ghostPieceEl(ghost), next++);
+    for (const ghost of removed) {
+      place(ghostPieceEl(ghost, true), indexById.has(ghost.piece.id) ? indexById.get(ghost.piece.id) : next++);
+    }
+    const onDrop = e.zoneDrop(comp, zone);
+    if (onDrop) {
+      e.wireDrop(zone, onDrop);
+      registerDropTarget(zone, onDrop);
+    }
+    wrap.appendChild(zone);
+    addRollControl(title, comp, pieces, e);
+    return wrap;
+  }
+  if (opts && opts.slot && comp.stack === 'vertical' &&
+    !(pieces.length > 0 && pieces.every((p) => hasZonePosition(p)))) {
+    // Vertical stack (board only, declared with `stack: 'vertical'`):
+    // the non-overlapping counterpart of the fans — the zone's cards
+    // sit one below another at FULL card size in the declared sort
+    // order, each wholly visible, starting below the on-zone title's
+    // strip when one is declared. The frame fills its slot in BOTH
+    // dimensions at all times, the same rule as the fans, and the
+    // one-card-wide column centres itself inside it. The step is the
+    // stack layout's constant — it NEVER shrinks, so a stack taller
+    // than its frame clips at the frame's bottom edge (the .zone-tight
+    // overflow rule) rather than overlapping its cards. The
+    // declaration ALONE drives this branch, exactly like the fans —
+    // `holds`/contents are never re-checked — and pieces carrying
+    // their own in-zone position are exempt (the guard above).
+    // Ghosts follow the fans' rule: pending pieces extend the stack,
+    // removed ghosts overlay the card they take away.
+    zone.classList.add('zone-tight');
+    zone.classList.add('zone-stack-vertical');
+    const layout = cardStackLayout(pieces.length + ghosts.length);
+    zone.style.width = `${opts.slot.w}px`;
+    zone.style.height = `${opts.slot.h}px`;
+    const cardLeft = Math.max(CARD_PAD, Math.round((opts.slot.w - CARD_W) / 2));
+    const place = (el, idx) => {
+      el.style.left = `${cardLeft}px`;
+      el.style.top = `${CARD_PAD + inlabelH + idx * layout.step}px`;
+      zone.appendChild(el);
+    };
+    const stacked = sortedPieces(pieces, comp.sort);
+    const indexById = new Map(stacked.map((p, i) => [p.id, i]));
+    stacked.forEach((piece, i) => place(pieceEl(piece, e), i));
+    let next = pieces.length;
+    for (const ghost of ghosts) place(ghostPieceEl(ghost), next++);
+    for (const ghost of removed) {
+      place(ghostPieceEl(ghost, true), indexById.has(ghost.piece.id) ? indexById.get(ghost.piece.id) : next++);
+    }
+    const onDrop = e.zoneDrop(comp, zone);
+    if (onDrop) {
+      e.wireDrop(zone, onDrop);
+      registerDropTarget(zone, onDrop);
+    }
+    wrap.appendChild(zone);
+    addRollControl(title, comp, pieces, e);
+    return wrap;
+  }
   if (opts && opts.slot && isCardZone(comp, allItems)) {
     // Tight card frame (board only): cards line up in one neat row/fan at
     // card size inside the declared slot, instead of spreading by their
@@ -727,10 +1033,10 @@ export function zoneComponentEl(comp, view, env, opts) {
     zone.classList.add('zone-tight');
     const layout = tightCardLayout(pieces.length + ghosts.length, opts.slot.w);
     zone.style.width = `${layout.width}px`;
-    zone.style.height = `${layout.height}px`;
+    zone.style.height = `${layout.height + inlabelH}px`;
     const place = (el, idx) => {
       el.style.left = `${CARD_PAD + idx * layout.step}px`;
-      el.style.top = `${CARD_PAD}px`;
+      el.style.top = `${CARD_PAD + inlabelH}px`;
       zone.appendChild(el);
     };
     // A zone declaring a sort order fans its cards in that order (the
@@ -764,7 +1070,10 @@ export function zoneComponentEl(comp, view, env, opts) {
   // would leave it. Generic: driven only by whether a position is
   // present, never by component or game.
   const flow = [];
+  const flowData = [];
+  let positionedCount = 0;
   const placeAbsolute = (el, piece) => {
+    positionedCount++;
     el.style.left = `${Math.min(0.92, piece.location.x) * 100}%`;
     el.style.top = `${Math.min(0.8, piece.location.y) * 100}%`;
     zone.appendChild(el);
@@ -777,7 +1086,10 @@ export function zoneComponentEl(comp, view, env, opts) {
     if (hasZonePosition(piece)) placeAbsolute(pieceEl(piece, e), piece);
     else unpositioned.push(piece);
   });
-  for (const piece of sortedPieces(unpositioned, comp.sort)) flow.push(pieceEl(piece, e));
+  for (const piece of sortedPieces(unpositioned, comp.sort)) {
+    flow.push(pieceEl(piece, e));
+    flowData.push(piece);
+  }
   const zoneGhosts = [
     ...ghosts.map((g) => ({ ghost: g, removed: false })),
     ...removed.map((g) => ({ ghost: g, removed: true })),
@@ -785,13 +1097,23 @@ export function zoneComponentEl(comp, view, env, opts) {
   zoneGhosts.forEach(({ ghost, removed: wasRemoved }) => {
     const el = ghostPieceEl(ghost, wasRemoved);
     if (hasZonePosition(ghost.piece)) placeAbsolute(el, ghost.piece);
-    else flow.push(el);
+    else {
+      flow.push(el);
+      flowData.push(ghost.piece);
+    }
   });
   if (flow.length) {
-    const grid = document.createElement('div');
-    grid.className = 'zone-grid';
-    for (const el of flow) grid.appendChild(el);
-    zone.appendChild(grid);
+    // A stacked zone of nothing but playing cards (faces or backs)
+    // with no positioned pieces fans its cards — see isPlayingCardLook
+    // above; everything else keeps the auto-arrangement grid. Board
+    // slots are excluded: inside a slot the tight frame (or the grid,
+    // for non-card zones) already owns the layout.
+    const fan = !(opts && opts.slot) && positionedCount === 0 && flowData.every(isPlayingCardLook);
+    const container = document.createElement('div');
+    container.className = fan ? 'card-fan' : 'zone-grid';
+    if (fan) zone.classList.add('zone-cardfan');
+    for (const el of flow) container.appendChild(el);
+    zone.appendChild(container);
   }
   const onDrop = e.zoneDrop(comp, zone);
   if (onDrop) {
@@ -828,22 +1150,69 @@ export function placedOnBoard(comp, board) {
   return [at.x, at.y, at.w, at.h].every((n) => typeof n === 'number' && Number.isFinite(n));
 }
 
+// The title a frame carries, or null when it carries none. A frame
+// names its area ONLY by declaring a seat (the same `seat` / `private`
+// declaration seatOfComponent reads for any component): the title is
+// that seat's identity — the claiming player's username, falling back
+// to the seat's label, falling back to the seat id itself when the
+// seats aren't to hand. A frame declaring no seat renders NO title:
+// the outline alone, exactly as frames have always rendered — so
+// existing setups (whose frames declare no seat) are untouched.
+export function frameTitleText(comp, seats) {
+  const seatId = seatOfComponent(comp);
+  if (!seatId) return null;
+  if (!seats) return seatId;
+  const seat = Array.isArray(seats) ? seats.find((s) => s && s.id === seatId) : seats[seatId];
+  if (!seat) return seatId;
+  return seat.username || seat.label || seatId;
+}
+
+// A frame: a bordered outline around a rectangular region of the
+// board (a player's personal area, say). Pure display — it renders an
+// empty bordered box, and NO text of its own — with ONE exception: a
+// frame that declares a seat (see frameTitleText) carries that seat's
+// identity as a single title sitting on its top border, so a player's
+// area names its player. That title is the only text a frame ever
+// shows. Its slot is pointer-transparent (boardComponentEl stamps the
+// class), so drags and taps cross it exactly as if it weren't there.
+// A declared `color` outlines it in that colour; undeclared, the
+// neutral frame border — declared only, like every colour here.
+export function frameEl(comp, view) {
+  const el = document.createElement('div');
+  el.className = 'board-frame';
+  el.dataset.componentId = comp.id;
+  if (typeof comp.color === 'string' && comp.color) {
+    el.style.borderColor = comp.color;
+  }
+  const title = frameTitleText(comp, view && view.seats);
+  if (title) {
+    const span = document.createElement('span');
+    span.className = 'board-frame-title';
+    span.textContent = title;
+    el.appendChild(span);
+  }
+  return el;
+}
+
 // The builder for one board-placeable component, by kind. (Boards and
 // counters are never children of a board.) `opts` carries board context
 // (the slot's pixel size) for builders that adapt to their slot.
 export function componentEl(comp, view, env, opts) {
   if (comp.kind === 'grid') return gridComponentEl(comp, view, env);
   if (comp.kind === 'zone') return zoneComponentEl(comp, view, env, opts);
-  if (comp.kind === 'supply') return supplyRowEl(comp, env);
+  if (comp.kind === 'supply') return supplyRowEl(comp, env, view && view.seats);
   if (comp.kind === 'scorecard') return scorecardEl(comp, view, env);
+  if (comp.kind === 'readout') return readoutEl(comp, view, env);
+  if (comp.kind === 'frame') return frameEl(comp, view, env);
   return null;
 }
 
 // A board surface inside its zoom/pan viewport: the placed components as
 // absolutely-positioned slots over a surface of width×height board units,
 // plus the zoom controls. The transform comes from env.boardTransform
-// (app.js owns the live zoom/pan state and the pointer wiring); with no
-// env the board renders at scale 1, top-left — the gallery's view.
+// (the shared board environment in web/boardenv.js owns the zoom/pan
+// state and the pointer wiring, for the live table and the gallery
+// alike); with no env the board renders at scale 1, top-left.
 export function boardComponentEl(board, components, view, env) {
   const e = envWith(env);
   const viewport = document.createElement('div');
@@ -883,16 +1252,23 @@ export function boardComponentEl(board, components, view, env) {
   } else {
     level.textContent = '100%';
   }
-  for (const comp of components) {
-    if (!placedOnBoard(comp, board)) continue;
-    // The slot's inner pixel size (the slot element pads by 3px a side) —
+  // Frames render FIRST, so their outlines sit behind every slot they
+  // surround (later siblings paint above earlier ones); the sort is
+  // stable, so all other components keep their declared order.
+  const placed = components.filter((comp) => placedOnBoard(comp, board));
+  const ordered = [
+    ...placed.filter((comp) => comp.kind === 'frame'),
+    ...placed.filter((comp) => comp.kind !== 'frame'),
+  ];
+  for (const comp of ordered) {
+    // The slot's inner pixel size (the slot element pads by 2px a side) —
     // the maximum a slot-hugging frame (tight card zones) may occupy.
     const child = componentEl(comp, view, e, {
-      slot: { w: comp.at.w * BOARD_UNIT - 6, h: comp.at.h * BOARD_UNIT - 6 },
+      slot: { w: comp.at.w * BOARD_UNIT - 4, h: comp.at.h * BOARD_UNIT - 4 },
     });
     if (!child) continue;
     const slot = document.createElement('div');
-    slot.className = 'board-slot';
+    slot.className = comp.kind === 'frame' ? 'board-slot board-slot-frame' : 'board-slot';
     slot.dataset.componentId = comp.id;
     slot.style.left = `${(comp.at.x / board.width) * 100}%`;
     slot.style.top = `${(comp.at.y / board.height) * 100}%`;
@@ -907,15 +1283,22 @@ export function boardComponentEl(board, components, view, env) {
 }
 
 // The one-line table status: setup, action/turn counts, open turn, turn
-// marker, GM mode, and the viewer's own pending-turn state.
+// marker, the simultaneous-phase shape when one is declared, GM mode,
+// and the viewer's own pending-turn state.
 export function statusText(summary, username) {
   const open = summary.ledger.openEntry;
   const turnMarker = summary.markers.current_turn;
+  const awaiting = summary.awaiting;
   const myPending = summary.pending.find((p) => p.actor === username && p.status === 'pending');
   return (
     `${summary.setupName} · ${summary.ledger.actionCount} actions in ${summary.ledger.entryCount} turns` +
     (open ? ` · open turn: ${open.actor}` : ' · no open turn') +
     (turnMarker ? ` · turn marker: ${turnMarker}` : '') +
+    (awaiting
+      ? awaiting.locked
+        ? ' · phase complete — waiting for the GM'
+        : ` · waiting on: ${awaiting.remaining.join(', ')}`
+      : '') +
     (summary.gmMode ? ` · GM-run table (GM: ${summary.gmUsername})` : '') +
     (myPending
       ? myPending.open
@@ -943,6 +1326,43 @@ export function seatRowEl(seat, env) {
     row.appendChild(btn);
   }
   return row;
+}
+
+// The display text for a readout tile: the CURRENT value of the marker
+// the tile is bound to, read from the view's markers (the same state
+// the markers panel below lists). An unset marker shows a neutral
+// dash — the tile never vanishes. A string value that names a seat is
+// shown as that seat's player once the seat is claimed (the seat-name
+// substitution, display-time only, exactly as for labels); anything
+// else is shown as stored (JSON for non-strings, like the panel).
+export function readoutValueText(comp, view) {
+  const markers = (view && view.markers) || {};
+  const raw = markers[comp.marker];
+  if (raw == null || raw === '') return '—';
+  if (typeof raw === 'string') {
+    const seats = (view && view.seats) || [];
+    const seat = Array.isArray(seats) ? seats.find((s) => s && s.id === raw) : null;
+    return seat && seat.username ? seat.username : raw;
+  }
+  return JSON.stringify(raw);
+}
+
+// A readout tile: a board display bound to a marker — the declared
+// label over the marker's current value. It holds nothing and takes
+// no interaction; it is built from the same summary as everything
+// else, so sync, playback and replay show it with no special cases.
+export function readoutEl(comp, view, env) {
+  const el = document.createElement('div');
+  el.className = 'readout';
+  el.dataset.componentId = comp.id;
+  const label = document.createElement('span');
+  label.className = 'readout-label';
+  label.textContent = componentDisplayLabel(comp, view && view.seats);
+  const value = document.createElement('strong');
+  value.className = 'readout-value';
+  value.textContent = readoutValueText(comp, view);
+  el.append(label, value);
+  return el;
 }
 
 // The markers block as an HTML string (the panel sets it via innerHTML):
@@ -1165,7 +1585,9 @@ export function pendingEntryEl(p, iAmGm, env) {
 }
 
 // One ledger entry: a turn's header (turn number, player, GM-approved
-// stamp, action count — or "Table admin" for seat-claim entries) and its
+// stamp, action count — or "Table admin" for seat-claim entries), the
+// entry's timestamp as a quiet trailing label (time of day under 18
+// hours old, "x days ago" beyond that — web/timefmt.js), and its
 // actions, annotations in italic purple.
 export function ledgerEntryEl(entry) {
   const block = document.createElement('div');
@@ -1178,6 +1600,13 @@ export function ledgerEntryEl(entry) {
       (entry.open ? ' · open' : '') +
       (entry.approvedFrom ? ' · GM-approved' : '') +
       ` · ${entry.actions.length} action${entry.actions.length === 1 ? '' : 's'}`;
+  const when = entryTimeLabel(entry);
+  if (when) {
+    const span = document.createElement('span');
+    span.className = 'entry-time';
+    span.textContent = ` · ${when}`;
+    head.appendChild(span);
+  }
   block.appendChild(head);
   const ul = document.createElement('ul');
   ul.className = 'log';

@@ -53,23 +53,24 @@ import {
 import {
   ghostLegend,
   supplyRowEl,
+  fillPiece,
   gridComponentEl,
   zoneComponentEl,
   scorecardEl,
   boardComponentEl,
   placedOnBoard,
-  BOARD_UNIT,
   statusText,
   seatRowEl,
   markerRowsHtml,
   counterRowEl,
+  readoutEl,
   gmInfoText,
   pendingEntryEl,
   ledgerEntryEl,
   isDieData,
   dieFaceLabel,
 } from './render.js';
-import { fitTransform, zoomAt, panBy, transformCss } from './boardview.js';
+import { createBoardEnv } from './boardenv.js';
 import { createAccordion, applyAccordion } from './accordion.js';
 
 const $ = (sel) => document.querySelector(sel);
@@ -111,12 +112,14 @@ let draftViewCache = null; // the draft's folded engine state, per render cycle
 let playback = null;
 let playbackBaseline = null;
 let playedEntrySeqs = new Set();
-// Board viewport state, per board component id: the live transform plus
-// whether the initial fit-to-view has happened. Kept outside the DOM
-// because render() rebuilds the board wholesale — the transform must
-// survive that. The live elements are re-registered on each render.
-const boardViews = new Map(); // boardId -> { t: {tx,ty,scale}, fitted }
-const liveBoards = new Map(); // boardId -> { vp, surface }
+// Board viewport state (per board component id: the live transform
+// plus whether the initial fit-to-view has happened) lives in the
+// shared board environment (web/boardenv.js) — the same module the
+// component gallery renders through, so both pages zoom, pan and fit
+// identically. Kept outside the DOM because render() rebuilds the
+// board wholesale — the transform must survive that; the live
+// elements are re-registered on each render's mount pass.
+const boardEnv = createBoardEnv();
 // The Game master section is an accordion, SHRUNK by default (Tyler,
 // 15 Dec 2026): the open/closed choice lives in this one state object
 // (web/accordion.js), render() re-applies it on every pass so polling
@@ -261,8 +264,7 @@ function openTable(id) {
   draft = null;
   draftViewCache = null;
   draftLoaded = false;
-  boardViews.clear();
-  liveBoards.clear();
+  boardEnv.reset();
   syncShareUrl();
   $('#table-id-label').textContent = `Table: ${id} — share this id with the other players`;
   $('#table-area').hidden = false;
@@ -310,6 +312,7 @@ function currentPollInterval() {
     gmUsername: summary.gmUsername,
     username,
     currentTurn: summary.markers ? summary.markers.current_turn : undefined,
+    awaiting: summary.awaiting || null,
     awaitingApproval: hasSubmittedTurnAwaiting(pendingEntries, username),
   });
 }
@@ -498,8 +501,12 @@ function showToast(text) {
 // The planning and the fold live in web/playback.js (pure, tested);
 // this section is the DOM half: timers, FLIP animation for moved
 // pieces (screen-space rects, so the board's zoom/pan is respected by
-// construction), fade/scale for spawns, a fading clone for removals,
-// and a number tick for counters. Playback renders through the
+// construction), pool tracking for spawns and removals — a piece
+// drawn from a supply travels from the pool's on-screen position to
+// its new home, and a piece returned to its supply travels back the
+// same way (fade/scale for spawns and a fading clone for removals
+// remain the fallback when a step names no pool, or the pool cannot
+// be located on screen) — and a number tick for counters. Playback renders through the
 // ordinary render() — effectiveSummary() serves the runner's folded
 // mid-playback summary — and always ends by snapping to the adopted
 // summary, so what settles on screen is exactly the server's state.
@@ -668,6 +675,26 @@ function findPieceEl(pieceId) {
   return null;
 }
 
+// A supply's on-screen rect, for the pool-tracking animations — or
+// null when the pool cannot be located: the supply row carries
+// data-supply-id (web/render.js) wherever it renders, the stacked
+// supplies panel or a board slot alike. The template piece (the
+// visible stack/token) is the precise endpoint; the row itself is
+// the fallback for a pool whose template is not currently drawn (a
+// spawn that just emptied it still shows its "Empty" row). A
+// missing or zero-size element — not rendered, hidden — yields null,
+// and the caller keeps the appear/vanish behaviour for that step.
+function findSupplyRect(supplyId) {
+  if (!supplyId) return null;
+  for (const row of document.querySelectorAll('[data-supply-id]')) {
+    if (row.dataset.supplyId !== supplyId) continue;
+    const el = row.querySelector('.piece') || row;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0 ? rect : null;
+  }
+  return null;
+}
+
 // A piece element's local unit scale: inside a board surface the
 // zoom transform scales it, so a screen-space delta converts back
 // through the surface's own scale; off-board pieces sit at scale 1.
@@ -701,14 +728,54 @@ function animatePlaybackStep(step, before) {
   } else if (step.type === 'piece_spawned' && step.pieceId) {
     const el = findPieceEl(step.pieceId);
     if (el) {
-      el.style.animationDuration = `${step.durationMs}ms`;
-      el.classList.add('pb-spawn');
+      // Drawn from a pool: the real element travels from the pool's
+      // on-screen position to the home this render gave it (FLIP,
+      // starting from the pool's rect). No pool named, or none
+      // locatable on screen: the fade/scale-in it always had.
+      const pool = findSupplyRect(step.fromSupply);
+      if (pool) {
+        flipPiece(el, { rect: pool }, step.durationMs);
+      } else {
+        el.style.animationDuration = `${step.durationMs}ms`;
+        el.classList.add('pb-spawn');
+      }
+    }
+  } else if (step.type === 'piece_spawned' && step.toSupply) {
+    // Pool to pool: the spawn was absorbed as stock, so no piece
+    // element exists in either render — a token clone built from the
+    // drawn prototype flies from the source pool's on-screen position
+    // to the destination pool's, centred on each pool, then is
+    // removed. Either pool not locatable on screen: the step passes
+    // with the counts already ticked in this render (nothing to fly).
+    const fromPool = findSupplyRect(step.fromSupply);
+    const toPool = findSupplyRect(step.toSupply);
+    if (fromPool && toPool && step.spawnProto) {
+      const SIZE = 48;
+      const clone = document.createElement('div');
+      clone.className = 'piece';
+      fillPiece(clone, { ...step.spawnProto, id: 'pb-pool-token' });
+      clone.classList.add('pb-removal');
+      clone.style.left = `${fromPool.left + fromPool.width / 2 - SIZE / 2}px`;
+      clone.style.top = `${fromPool.top + fromPool.height / 2 - SIZE / 2}px`;
+      clone.style.width = `${SIZE}px`;
+      clone.style.height = `${SIZE}px`;
+      document.body.appendChild(clone);
+      clone.style.transition = `transform ${step.durationMs}ms ease`;
+      const dx = (toPool.left + toPool.width / 2) - (fromPool.left + fromPool.width / 2);
+      const dy = (toPool.top + toPool.height / 2) - (fromPool.top + fromPool.height / 2);
+      requestAnimationFrame(() => {
+        clone.style.transform = `translate(${dx}px, ${dy}px)`;
+      });
+      setTimeout(() => clone.remove(), step.durationMs + 60);
     }
   } else if (step.type === 'piece_removed' && step.pieceId) {
     const from = before.get(step.pieceId);
     if (from) {
       // The real element is gone in the new render: a fixed-position
-      // clone at its last rect fades away in its place.
+      // clone at its last rect stands in for the step. Returned to a
+      // pool, the clone travels back to the pool's on-screen position
+      // over the step and is removed on arrival; with no pool named,
+      // or none locatable, it fades away in place, as before.
       const clone = from.el.cloneNode(true);
       clone.classList.add('pb-removal');
       clone.style.left = `${from.rect.left}px`;
@@ -716,7 +783,17 @@ function animatePlaybackStep(step, before) {
       clone.style.width = `${from.rect.width}px`;
       clone.style.height = `${from.rect.height}px`;
       document.body.appendChild(clone);
-      requestAnimationFrame(() => clone.classList.add('pb-removal-out'));
+      const pool = findSupplyRect(step.toSupply);
+      if (pool) {
+        clone.style.transition = `transform ${step.durationMs}ms ease`;
+        const dx = pool.left - from.rect.left;
+        const dy = pool.top - from.rect.top;
+        requestAnimationFrame(() => {
+          clone.style.transform = `translate(${dx}px, ${dy}px)`;
+        });
+      } else {
+        requestAnimationFrame(() => clone.classList.add('pb-removal-out'));
+      }
       setTimeout(() => clone.remove(), step.durationMs + 60);
     }
   } else if (step.type === 'counter_changed' && step.counter && step.counter.id) {
@@ -981,6 +1058,32 @@ function draftGateError(type) {
     !summary.seats.some((s) => s.username === username)
   ) {
     return `"${username}" holds no seat at this table — claim a seat before moving pieces`;
+  }
+  // A simultaneous phase (the summary's awaiting shape) replaces the
+  // one-at-a-time gates with set membership — the same rules the
+  // server applies at submission, in the same words where they meet.
+  const phase = summary.awaiting;
+  if (phase) {
+    if (phase.locked) {
+      return 'everyone has submitted this phase — the table is waiting for the GM\'s ruling';
+    }
+    if (!phase.declared.includes(username)) {
+      return `the GM is running a simultaneous phase and you are not in it — waiting on: ${phase.remaining.join(', ')}`;
+    }
+    if (phase.submitted.includes(username)) {
+      return 'you have already submitted this phase — your turn is waiting for the GM\'s ruling along with the others';
+    }
+    const outside = pendingEntries.find(
+      (p) =>
+        p.status === 'pending' &&
+        !p.open &&
+        p.actor !== username &&
+        !phase.declared.includes(p.actor)
+    );
+    if (outside) {
+      return `${outside.actor}'s turn is waiting for GM approval — no movements until the GM approves or rejects it`;
+    }
+    return null;
   }
   const awaitingOther = pendingEntries.find(
     (p) => p.status === 'pending' && !p.open && p.actor !== username
@@ -1319,133 +1422,13 @@ function completeMove(drag, to) {
 // ---------------------------------------------------------------------------
 // Board viewports — zoom & pan over a board surface
 // ---------------------------------------------------------------------------
-// The transform math is pure (web/boardview.js); this section owns the
-// live state and the pointer wiring. Gestures: wheel zooms around the
-// cursor, the buttons zoom around the centre / refit, dragging EMPTY
-// board background pans, and two-finger pinch zooms on touch. Pieces
-// keep their own gestures — a pointer that starts on a piece never pans,
-// and HTML5 drags are untouched (they don't surface as pointer moves).
-
-function boardState(id) {
-  if (!boardViews.has(id)) boardViews.set(id, { t: { tx: 0, ty: 0, scale: 1 }, fitted: false });
-  return boardViews.get(id);
-}
-
-function applyBoardTransform(id) {
-  const live = liveBoards.get(id);
-  if (!live) return;
-  const st = boardState(id);
-  live.surface.style.transform = transformCss(st.t);
-  const level = live.vp.querySelector('.board-zoom-level');
-  if (level) level.textContent = `${Math.round(st.t.scale * 100)}%`;
-}
-
-function zoomBoardBy(id, factor) {
-  const live = liveBoards.get(id);
-  if (!live) return;
-  const st = boardState(id);
-  st.t = zoomAt(st.t, factor, live.vp.clientWidth / 2, live.vp.clientHeight / 2);
-  applyBoardTransform(id);
-}
-
-// Wire one freshly-rendered viewport: fit on first sight, then wheel,
-// pan and pinch. Called from render()'s mount pass, once the element is
-// in the document and can be measured.
-function wireBoardViewport(vp, surface, board) {
-  const id = board.id;
-  const st = boardState(id);
-  liveBoards.set(id, { vp, surface });
-  if (!st.fitted) {
-    st.t = fitTransform(
-      vp.clientWidth, vp.clientHeight,
-      board.width * BOARD_UNIT, board.height * BOARD_UNIT
-    );
-    st.fitted = true;
-  }
-  applyBoardTransform(id);
-
-  vp.addEventListener('wheel', (ev) => {
-    ev.preventDefault();
-    const rect = vp.getBoundingClientRect();
-    st.t = zoomAt(st.t, ev.deltaY < 0 ? 1.12 : 1 / 1.12, ev.clientX - rect.left, ev.clientY - rect.top);
-    applyBoardTransform(id);
-  }, { passive: false });
-
-  const pointers = new Map(); // pointerId -> { x, y }
-  let pan = null; // { id, startX, startY, tx, ty, active }
-  let pinch = null; // { dist, midX, midY, t } — snapshot at pinch start
-  let suppressClickUntil = 0;
-
-  vp.addEventListener('click', (ev) => {
-    if (Date.now() < suppressClickUntil) {
-      ev.stopPropagation();
-      ev.preventDefault();
-    }
-  }, true);
-
-  vp.addEventListener('pointerdown', (ev) => {
-    if (ev.target.closest('.board-controls')) return;
-    pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
-    if (pointers.size === 2) {
-      const [a, b] = [...pointers.values()];
-      pinch = {
-        dist: Math.hypot(a.x - b.x, a.y - b.y),
-        midX: (a.x + b.x) / 2,
-        midY: (a.y + b.y) / 2,
-        t: { ...st.t },
-      };
-      pan = null;
-      vp.setPointerCapture(ev.pointerId);
-    } else if (pointers.size === 1) {
-      // A pointer starting on a piece belongs to the piece (drag / tap).
-      if (ev.target.closest('.piece')) return;
-      pan = { id: ev.pointerId, startX: ev.clientX, startY: ev.clientY, tx: st.t.tx, ty: st.t.ty, active: false };
-    }
-  });
-
-  vp.addEventListener('pointermove', (ev) => {
-    if (!pointers.has(ev.pointerId)) return;
-    pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
-    if (pinch && pointers.size === 2) {
-      const [a, b] = [...pointers.values()];
-      const dist = Math.hypot(a.x - b.x, a.y - b.y);
-      const midX = (a.x + b.x) / 2;
-      const midY = (a.y + b.y) / 2;
-      if (pinch.dist > 0) {
-        // Zoom around the pinch's starting midpoint (in viewport coords),
-        // then follow the midpoint's own movement as a pan.
-        const rect = vp.getBoundingClientRect();
-        const zoomed = zoomAt(
-          pinch.t, dist / pinch.dist,
-          pinch.midX - rect.left, pinch.midY - rect.top
-        );
-        st.t = panBy(zoomed, midX - pinch.midX, midY - pinch.midY);
-        applyBoardTransform(id);
-      }
-    } else if (pan && ev.pointerId === pan.id) {
-      const dx = ev.clientX - pan.startX;
-      const dy = ev.clientY - pan.startY;
-      if (!pan.active && Math.hypot(dx, dy) > 5) {
-        pan.active = true;
-        vp.setPointerCapture(ev.pointerId);
-      }
-      if (pan.active) {
-        st.t = { tx: pan.tx + dx, ty: pan.ty + dy, scale: st.t.scale };
-        applyBoardTransform(id);
-      }
-    }
-  });
-
-  const endPointer = (ev) => {
-    const wasActive = (pan && pan.active && ev.pointerId === pan.id) || (pinch && pointers.size === 2);
-    pointers.delete(ev.pointerId);
-    if (pan && ev.pointerId === pan.id) pan = null;
-    if (pointers.size < 2) pinch = null;
-    if (wasActive) suppressClickUntil = Date.now() + 250;
-  };
-  vp.addEventListener('pointerup', endPointer);
-  vp.addEventListener('pointercancel', endPointer);
-}
+// The live state and pointer wiring live in the shared board
+// environment (web/boardenv.js — createBoardEnv above): fit on first
+// sight, wheel zoom around the cursor, the buttons zoom around the
+// centre / refit, dragging EMPTY board background pans, two-finger
+// pinch zooms on touch. render()'s mount pass registers each freshly
+// rendered viewport with it, once the element is in the document and
+// can be measured.
 
 // ---------------------------------------------------------------------------
 // Rendering
@@ -1594,7 +1577,7 @@ function render() {
     const all = piecesAt(componentId, cell);
     return marked.size === 0 ? all : all.filter((p) => !marked.has(p.id));
   };
-  const view = { piecesAt: viewPiecesAt, ghostsAt, removedAt, seats: vs.seats };
+  const view = { piecesAt: viewPiecesAt, ghostsAt, removedAt, seats: vs.seats, markers: vs.markers };
   const env = {
     isPicked,
     anyPicked: () => pickedUp !== null,
@@ -1615,14 +1598,30 @@ function render() {
       render();
     },
     wireDrop: addDropTarget,
-    // Dropping a piece that came from a supply returns it (piece_removed).
+    // Dropping onto a supply is the pool gesture, in both directions:
+    // a SPAWN drag (a token picked up out of another pool) dropped here
+    // moves the token pool to pool — one piece_spawned whose `to` names
+    // this supply, absorbed as stock; a PIECE drag dropped here puts
+    // the piece into this pool — a plain piece_removed when this pool
+    // is the piece's own origin (the return it always was), otherwise
+    // piece_removed with `toSupply` naming this pool. Dropping a pool's
+    // own template back onto itself is a no-op (the drag just cancels).
     supplyDrop: (supply) => (drag) => {
+      if (drag.kind === 'spawn') {
+        if (drag.supplyId === supply.id) return;
+        routeAction('piece_spawned', {
+          fromSupply: drag.supplyId,
+          to: { component: supply.id },
+        });
+        return;
+      }
       if (drag.kind !== 'piece') return;
       const piece = effectiveSummary().pieces[drag.pieceId];
-      if (piece && piece.fromSupply === supply.id) {
+      if (!piece) return;
+      if (piece.fromSupply === supply.id) {
         routeAction('piece_removed', { pieceId: piece.id });
       } else {
-        throw new Error('only pieces from this supply can be returned to it');
+        routeAction('piece_removed', { pieceId: piece.id, toSupply: supply.id });
       }
     },
     gridDrop: (comp, idx) => (drag) => completeMove(drag, { component: comp.id, cell: idx }),
@@ -1677,13 +1676,10 @@ function render() {
     reject: (p) => act(() => rejectPending(p.id)),
     // Board viewports: render.js draws the surface and controls from this
     // state; the pointer wiring happens in the mount pass below.
-    boardTransform: (id) => boardState(id).t,
-    zoomIn: (id) => zoomBoardBy(id, 1.25),
-    zoomOut: (id) => zoomBoardBy(id, 1 / 1.25),
-    zoomFit: (id) => {
-      boardState(id).fitted = false;
-      render();
-    },
+    boardTransform: boardEnv.boardTransform,
+    zoomIn: boardEnv.zoomIn,
+    zoomOut: boardEnv.zoomOut,
+    zoomFit: boardEnv.zoomFit,
     wireViewport: () => {}, // wired in the mount pass, once measurable
   };
 
@@ -1703,7 +1699,7 @@ function render() {
   suppliesEl.innerHTML = '';
   for (const supply of byKind('supply')) {
     if (onBoard.has(supply.id)) continue; // placed supplies live on the board
-    suppliesEl.appendChild(supplyRowEl(supply, env));
+    suppliesEl.appendChild(supplyRowEl(supply, env, view.seats));
   }
 
   // --- Board components (boards, then unplaced grids and free zones) --------
@@ -1720,6 +1716,8 @@ function render() {
       compEl.appendChild(zoneComponentEl(comp, view, env));
     } else if (comp.kind === 'scorecard') {
       compEl.appendChild(scorecardEl(comp, view, env));
+    } else if (comp.kind === 'readout') {
+      compEl.appendChild(readoutEl(comp, view, env));
     }
   }
   // Mount pass: now the viewports are in the document and measurable —
@@ -1727,7 +1725,7 @@ function render() {
   for (const vp of compEl.querySelectorAll('.board-viewport')) {
     const board = boards.find((b) => b.id === vp.dataset.boardId);
     const surface = vp.querySelector('.board-surface');
-    if (board && surface) wireBoardViewport(vp, surface, board);
+    if (board && surface) boardEnv.mount(vp, surface, board);
   }
   restoreCellEdit(cellEdit);
 
@@ -1746,7 +1744,14 @@ function render() {
   // Undo in the same row is the open-table/GM one, as before.
   const inDraftMode = draftMode();
   $('#end-turn').textContent = inDraftMode ? 'Submit turn' : 'End turn';
-  $('#end-turn').disabled = inDraftMode && !(draft && draft.actions.length > 0);
+  // In a simultaneous phase, Submit is live only for a player the
+  // phase is still waiting on — anyone else (not in the set, already
+  // submitted, or the phase complete) gets a disabled button, with
+  // the status line above saying why ("waiting on: …").
+  const phaseBlocksSubmit =
+    inDraftMode && !!summary.awaiting && !summary.awaiting.remaining.includes(username);
+  $('#end-turn').disabled =
+    (inDraftMode && !(draft && draft.actions.length > 0)) || phaseBlocksSubmit;
   const hasDraft = !!(draft && draft.actions.length > 0);
   $('#draft-undo').hidden = !inDraftMode;
   $('#draft-redo').hidden = !inDraftMode;
@@ -1837,12 +1842,13 @@ function render() {
 }
 
 // ---------------------------------------------------------------------------
-// Hamburger menu — New game, the gallery, and the Games list
+// Hamburger menu — New game, the gallery, the Games list, the Game lab
 // ---------------------------------------------------------------------------
 // Just links now. The list of games used to be fetched and rendered
 // inline here; it outgrew the menu, so it lives on its own page
 // (/games.html — every table, most recently active first, in its
 // management form with the delete controls) and the menu links to it.
+// The Game lab (/lab.html) is the game-testing framework's registry.
 
 const menuEl = $('#menu');
 const menuBtn = $('#menu-btn');

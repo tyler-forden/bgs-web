@@ -8,8 +8,9 @@
 // snapshot, so the viewer SEES the turn happen (a piece travels, a
 // card appears, a counter ticks). This module decides WHAT plays and
 // steps the fold; app.js owns the timers and the DOM animation around
-// each step (FLIP for moves, fade/scale for spawns, fade-out for
-// removals, a number tick for counters). Kept DOM-free so the rules
+// each step (FLIP for moves, pool-tracking travel for spawns and
+// removals that name a pool — fade/scale and fade-out remain their
+// no-pool fallback — and a number tick for counters). Kept DOM-free so the rules
 // are unit-testable (test/playback.test.js).
 //
 // The rules (Tyler, 15 Dec 2026):
@@ -22,8 +23,8 @@
 //     progress; it plays once it closes, if it arrived after load);
 //   - an entry plays at most once per page session (the caller keeps
 //     the played set);
-//   - ~300–500ms per visual action, compressed for long turns so a
-//     whole turn stays watchable, with a floor of ~120ms per action;
+//   - ~600ms per visual action, compressed for long turns so a
+//     whole turn stays watchable, with a floor of ~170ms per action;
 //   - playback never disturbs a local GM-table draft and cancels to
 //     the true state the moment the viewer acts or a newer state
 //     arrives — that policy lives in app.js; this module's runner
@@ -70,11 +71,14 @@ export function isVisualAction(action) {
 }
 
 // Per-action step time for a turn with `visualCount` visual actions:
-// a comfortable ~420ms each, compressed once a turn runs long so the
-// whole entry stays under ~4.2s, never below the 120ms floor.
+// a comfortable ~600ms each, compressed once a turn runs long so the
+// whole entry stays under ~6s, never below the 170ms floor. (Slowed
+// from 420ms / ~4.2s / 120ms at Tyler's ask, 16 Dec 2026 — every
+// constant scaled by the same ~1.4x so short, long and very long
+// turns all step slower by the same proportion.)
 export function stepDurationMs(visualCount) {
   if (!visualCount || visualCount <= 0) return 0;
-  return Math.max(120, Math.min(420, Math.floor(4200 / visualCount)));
+  return Math.max(170, Math.min(600, Math.floor(6000 / visualCount)));
 }
 
 // Which of the held ledger entries should play back now?
@@ -126,6 +130,35 @@ export function planSummary(prevState, baseSummary) {
   return { ...(baseSummary || {}), ...stateToSummaryFields(prevState) };
 }
 
+// The supply a spawn's destination names, when it names one: a
+// pool-to-pool spawn is absorbed as stock, so its `to` component IS
+// the destination pool. Null when the destination is anything else
+// (a zone, a grid — an ordinary spawn creating a piece there).
+export function spawnDestSupply(summary, payload) {
+  const to = (payload || {}).to;
+  if (!to || !to.component) return null;
+  const comp = ((summary || {}).components || []).find((c) => c.id === to.component);
+  return comp && comp.kind === 'supply' ? comp.id : null;
+}
+
+// The prototype a spawn drew, read from the BEFORE summary: a stack
+// supply's top prototype (its last element), a plain supply's display
+// prototype, or the action's own inline prototype for a direct spawn.
+// Null when nothing can be named (the presenter then skips the
+// pool-to-pool flight for that step).
+export function spawnDrawnProto(summary, payload) {
+  const p = payload || {};
+  if (p.fromSupply) {
+    const sup = ((summary || {}).components || []).find((c) => c.id === p.fromSupply);
+    if (!sup) return null;
+    if (Array.isArray(sup.pieces) && sup.pieces.length) {
+      return sup.pieces[sup.pieces.length - 1];
+    }
+    return sup.piece || null;
+  }
+  return p.piece || null;
+}
+
 // A counter's current value in a summary (null when absent) — the
 // playback driver reads the before/after values of a counter_changed
 // step straight from the folded summaries, so clamping and value-vs-
@@ -168,11 +201,25 @@ export function overlaySummaryPieces(summary, finalPieces) {
 //   runner.advance()     → folds any leading non-visual actions, then
 //                          one visual action, and describes the step:
 //                          { type, pieceId, counter, scorecard,
+//                            fromSupply, toSupply,
 //                            durationMs, entrySeq, actor }
 //                          counter is { id, from, to } for a
 //                          counter_changed step, else null; scorecard
 //                          is { id, row, seat } for a scorecard_cell_set
-//                          step, else null. Returns
+//                          step, else null; fromSupply names the pool a
+//                          piece_spawned step drew from (else null) and
+//                          toSupply the pool a step's token lands in: a
+//                          piece_removed step's named destination when
+//                          it carries one, else the removed piece's
+//                          origin supply, read from the before summary;
+//                          and for a piece_spawned step whose `to`
+//                          names a supply (a pool-to-pool move, absorbed
+//                          as stock — no pieceId), that supply, with
+//                          spawnProto carrying the prototype drawn, so
+//                          the presenter can fly a token clone between
+//                          the two pools. The presenter tracks the
+//                          piece between the pool and its home when it
+//                          can locate the pool on screen. Returns
 //                          null when playback is finished, cancelled
 //                          or broken.
 //   runner.cancel()      → stops: advance() returns null from now on
@@ -236,18 +283,45 @@ export function createPlayback(plans, fold) {
           if (isVisualAction(raw)) {
             const action = res.action || raw;
             const payload = action.payload || {};
+            const pieceId =
+              payload.pieceId ||
+              (payload.piece && payload.piece.id) ||
+              null;
             stepped = {
               type: raw.type,
-              pieceId:
-                payload.pieceId ||
-                (payload.piece && payload.piece.id) ||
-                null,
+              pieceId,
               // A roll names every die it turned (the fold has already
               // set their final faces; the presenter tumbles exactly
               // these elements for the step).
               pieceIds:
                 raw.type === 'dice_rolled'
                   ? (payload.rolls || []).map((r) => r.pieceId)
+                  : null,
+              // Pool tracking: a spawn's pool rides on its recorded
+              // payload (fromSupply); a removal's pool is its named
+              // destination when the action carries one, else the
+              // removed piece's own origin supply in the BEFORE
+              // summary — the fold returns a piece to exactly that
+              // supply. Null when the piece has no pool (the presenter
+              // then keeps the appear/vanish behaviour for that step).
+              fromSupply:
+                raw.type === 'piece_spawned' ? payload.fromSupply || null : null,
+              toSupply:
+                raw.type === 'piece_removed'
+                  ? (typeof payload.toSupply === 'string' && payload.toSupply) ||
+                    (pieceId && before.pieces
+                      ? (before.pieces[pieceId] || {}).fromSupply || null
+                      : null)
+                  : raw.type === 'piece_spawned' && !pieceId
+                    ? spawnDestSupply(before, payload)
+                    : null,
+              // The prototype a pool-to-pool spawn drew (the presenter
+              // builds its flying token from it): the source stack's
+              // top, the source supply's display prototype, or the
+              // action's own inline prototype. Null for other steps.
+              spawnProto:
+                raw.type === 'piece_spawned' && !pieceId
+                  ? spawnDrawnProto(before, payload)
                   : null,
               counter:
                 raw.type === 'counter_changed'
