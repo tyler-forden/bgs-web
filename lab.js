@@ -7,6 +7,9 @@
 // document home is game-registry.md, and this page mirrors it.
 
 import { DESIGNS, REFERENCE_GAMES } from './lab-data.js';
+import { wireMenu } from './menu.js';
+
+wireMenu();
 
 const PARTS = ['Objective', 'Contents', 'Setup', 'Flow'];
 

@@ -1294,12 +1294,14 @@ export function boardComponentEl(board, components, view, env) {
 export function statusText(summary, username) {
   const open = summary.ledger.openEntry;
   const turnMarker = summary.markers.current_turn;
+  const winner = summary.markers.winner;
   const awaiting = summary.awaiting;
   const myPending = summary.pending.find((p) => p.actor === username && p.status === 'pending');
   return (
     `${summary.setupName} · ${summary.ledger.actionCount} actions in ${summary.ledger.entryCount} turns` +
     (open ? ` · open turn: ${open.actor}` : ' · no open turn') +
     (turnMarker ? ` · turn marker: ${turnMarker}` : '') +
+    (winner ? ` · 🏆 Game over — ${winner} wins` : '') +
     (awaiting
       ? awaiting.locked
         ? ' · phase complete — waiting for the GM'
@@ -1491,6 +1493,12 @@ export function legendItems(summary) {
 // null when the state carries no turn information worth a pill.
 export function turnPillText(summary, username) {
   if (!summary) return null;
+  // A declared winner outranks every turn shape: the game is over.
+  // The winner is a table fact the GM sets through their own path
+  // (the `winner` marker, alongside current_turn) when the game
+  // ends; every client renders it the same way.
+  const winner = summary.markers ? summary.markers.winner : null;
+  if (winner) return `🏆 ${winner} wins`;
   const symbols = seatSymbols(summary.components);
   const symbolFor = (name) => {
     const seat = (summary.seats || []).find((s) => s.username === name);
@@ -1504,14 +1512,25 @@ export function turnPillText(summary, username) {
     }
     return 'Waiting for the GM';
   }
-  // A submitted turn of mine waiting on the GM outranks the marker:
-  // the marker still names me (play passes only when the GM rules),
-  // but what the table is actually waiting on is the ruling.
-  const mine = (summary.pending || []).find(
-    (p) => p.actor === username && p.status === 'pending' && !p.open
+  // A submitted turn waiting on the GM outranks the marker: the
+  // marker still names the submitter (play passes only when the GM
+  // rules), but what the table is actually waiting on is the ruling.
+  // The wait is SHARED bookkeeping, derived the same way for every
+  // viewer (Tyler, 16 Dec 2026 — the pill used to read only the
+  // viewer's own pending list, so the opponent's pill kept saying
+  // "X to move" while a ruling was awaited): a viewer entitled to
+  // see the pending list (the submitter, the GM) names the actor
+  // straight from it; everyone else — whose list is filtered empty
+  // by design — names the player the marker still points at,
+  // cross-checked against the public pending count. Both inputs ride
+  // the sync payload every client receives (a submission moves the
+  // pending version, so the opponent's next poll carries them).
+  const visible = (summary.pending || []).find(
+    (p) => p.status === 'pending' && !p.open
   );
-  if (mine) return 'Waiting for the GM';
   const turn = summary.markers ? summary.markers.current_turn : null;
+  const waitingOn = visible ? visible.actor : (summary.pendingCount > 0 ? turn : null);
+  if (waitingOn) return `${symbolFor(waitingOn)}${waitingOn} — waiting for the GM`;
   if (turn) return `${symbolFor(turn)}${turn} to move`;
   return null;
 }

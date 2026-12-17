@@ -10,6 +10,9 @@
 // lands you on the new table.
 
 import { api } from './api.js';
+import { wireMenu } from './menu.js';
+
+wireMenu();
 
 const $ = (sel) => document.querySelector(sel);
 

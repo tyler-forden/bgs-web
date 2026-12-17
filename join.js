@@ -10,6 +10,9 @@
 // Player links that carry both parameters skip this screen entirely.
 
 import { tableIdFrom } from './url-params.js';
+import { wireMenu } from './menu.js';
+
+wireMenu();
 
 const params = new URLSearchParams(location.search);
 const input = document.querySelector('#join-input');

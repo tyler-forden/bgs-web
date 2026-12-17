@@ -5,10 +5,26 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Choose your name — Board Game Sandbox</title>
 <link rel="stylesheet" href="style.css">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#f6f4ef">
 </head>
 <body>
 <header>
-  <h1>🎲 Board Game Sandbox</h1>
+  <div class="header-row">
+    <button id="menu-btn" class="menu-btn" aria-label="Menu" aria-haspopup="true">☰</button>
+    <h1>🎲 Board Game Sandbox</h1>
+  </div>
+  <nav id="menu" class="menu" hidden>
+    <a class="menu-item" href="/create.html">➕ New game</a>
+    <a class="menu-item" href="/gallery.html">Component gallery</a>
+    <a class="menu-item" href="/games.html">Games</a>
+    <a class="menu-item" href="/lab.html">Game lab</a>
+    <a class="menu-item" href="/join.html">🚪 Join a game</a>
+    <a class="menu-item" id="menu-install" href="#" hidden>📲 Install app</a>
+    <button class="menu-item" id="menu-notify" type="button" hidden>🔔 Notifications</button>
+    <a class="menu-item" href="/token.html">🔑 API token</a>
+    <a class="menu-item" id="menu-change-name" href="/name.html?edit=1">✏️ Change name</a>
+  </nav>
 </header>
 
 <main class="create-page">

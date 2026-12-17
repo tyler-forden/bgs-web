@@ -11,6 +11,9 @@
 
 import { api } from './api.js';
 import { sortTables, relativeTime } from './gameslist.js';
+import { wireMenu } from './menu.js';
+
+wireMenu();
 
 const $ = (sel) => document.querySelector(sel);
 const username = localStorage.getItem('bgs-username') || '';

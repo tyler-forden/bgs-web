@@ -5,6 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>API token — Board Game Sandbox</title>
 <link rel="stylesheet" href="style.css">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#f6f4ef">
 <style>
   .token-box {
     font-family: ui-monospace, monospace;
@@ -21,7 +23,21 @@
 </head>
 <body>
 <header>
-  <h1>🎲 Board Game Sandbox — API token</h1>
+  <div class="header-row">
+    <button id="menu-btn" class="menu-btn" aria-label="Menu" aria-haspopup="true">☰</button>
+    <h1>🎲 Board Game Sandbox — API token</h1>
+  </div>
+  <nav id="menu" class="menu" hidden>
+    <a class="menu-item" href="/create.html">➕ New game</a>
+    <a class="menu-item" href="/gallery.html">Component gallery</a>
+    <a class="menu-item" href="/games.html">Games</a>
+    <a class="menu-item" href="/lab.html">Game lab</a>
+    <a class="menu-item" href="/join.html">🚪 Join a game</a>
+    <a class="menu-item" id="menu-install" href="#" hidden>📲 Install app</a>
+    <button class="menu-item" id="menu-notify" type="button" hidden>🔔 Notifications</button>
+    <a class="menu-item" href="/token.html">🔑 API token</a>
+    <a class="menu-item" id="menu-change-name" href="/name.html?edit=1">✏️ Change name</a>
+  </nav>
   <p class="hint">Issue an API token for a username. A token lets a program
      (e.g. the Muse GM connector) act at tables <em>as that username</em> —
      nothing more. <a href="/">Back to the tables</a></p>
@@ -48,6 +64,10 @@
   </section>
 </main>
 
+<script type="module">
+  import { wireMenu } from '/menu.js';
+  wireMenu();
+</script>
 <script>
   const $ = (sel) => document.querySelector(sel);
   $('#issue').addEventListener('click', async () => {

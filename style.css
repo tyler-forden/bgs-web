@@ -1,4 +1,18 @@
 * { box-sizing: border-box; }
+
+/* Theme tokens. The header menu and its button are written against
+   these variables — but they were never defined anywhere, so every
+   var() resolved to nothing and the menu panel rendered TRANSPARENT
+   over the board (Tyler's Android screenshot, 17 Dec 2026: the menu
+   items sat straight on the canvas). They are defined here, once, in
+   the one stylesheet every page links, with the app's warm palette. */
+:root {
+  --panel: #fffdf8;
+  --panel-2: #efe9db;
+  --line: #d9d2c2;
+  --ink: #222;
+  --muted: #666;
+}
 body {
   font-family: system-ui, -apple-system, sans-serif;
   margin: 0 auto;
@@ -29,19 +43,61 @@ button:disabled { opacity: .45; cursor: default; }
 .header-row h1 { margin: 0; }
 .menu-btn {
   font-size: 1.15rem; line-height: 1; padding: .35rem .6rem;
-  background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+  background: var(--panel, #fffdf8); border: 1px solid var(--line, #d9d2c2); border-radius: 8px;
   cursor: pointer;
 }
 .menu {
   margin: .6rem 0 0; padding: .5rem; max-width: 420px;
-  background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+  /* The fallbacks are deliberate: the panel must stay opaque even if
+     the theme tokens above ever fail to load. */
+  background: var(--panel, #fffdf8); border: 1px solid var(--line, #d9d2c2); border-radius: 10px;
   box-shadow: 0 8px 24px rgba(0, 0, 0, .18);
+  position: relative; z-index: 95;
 }
+/* Dark scheme: the panel follows the OS theme. The tokens are
+   re-scoped to the menu subtree, so the panel and everything in it
+   go dark together (the rest of the app keeps its light chrome). */
+@media (prefers-color-scheme: dark) {
+  .menu, .install-help {
+    --panel: #26241f;
+    --panel-2: #3a372e;
+    --line: #4a463c;
+    --ink: #f0ead9;
+    --muted: #a89f8d;
+  }
+}
+
+/* The manual-install instructions panel (iOS Share route): a small
+   card fixed over the bottom of the screen, built by web/menu.js on
+   the first tap of the Install entry there. */
+.install-help {
+  position: fixed;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: calc(1rem + env(safe-area-inset-bottom, 0px));
+  width: min(92vw, 380px);
+  background: var(--panel, #fffdf8);
+  color: var(--ink, #222);
+  border: 1px solid var(--line, #d9d2c2);
+  border-radius: 12px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, .25);
+  padding: .8rem .9rem;
+  z-index: 120;
+}
+.install-help[hidden] { display: none; }
+.install-help p { margin: 0 0 .55rem; }
+.install-help-title { font-weight: 700; }
 .menu-item {
   display: block; padding: .45rem .6rem; border-radius: 6px;
   color: var(--ink); text-decoration: none; font-weight: 600;
 }
 .menu-item:hover { background: var(--panel-2); }
+/* The Notifications entry is a <button> wearing the menu-item look. */
+button.menu-item {
+  font: inherit; text-align: left; background: none; border: 0;
+  width: 100%; cursor: pointer;
+}
+button.menu-item:hover { background: var(--panel-2); }
 .menu-section {
   margin: .5rem .6rem .25rem; font-size: .78rem; font-weight: 700;
   text-transform: uppercase; letter-spacing: .06em; color: var(--muted);
@@ -546,6 +602,21 @@ main { display: flex; gap: 1.5rem; align-items: flex-start; flex-wrap: wrap; }
   border: 1px solid #c9c0a8;
   border-radius: 12px;
   touch-action: none;
+  /* No text selection on the canvas (Tyler, 16 Dec 2026): dragging
+     pieces across labels, zone titles and counter tiles highlighted
+     text and distracted. Scoped to the viewport — everything the
+     board renders lives inside it, including the floating cluster
+     and the legend strip — while the sheet (Log entries, chat) and
+     the page's forms stay selectable as always. Editable fields ON
+     the canvas (scorecard cells) opt back in below. */
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+.board-viewport input,
+.board-viewport textarea {
+  user-select: text;
+  -webkit-user-select: text;
 }
 .board-surface {
   position: absolute;
@@ -665,9 +736,6 @@ main { display: flex; gap: 1.5rem; align-items: flex-start; flex-wrap: wrap; }
 .counter-row { display: flex; align-items: center; gap: .6rem; padding: .3rem 0; }
 .counter-row span { flex: 1; }
 .counter-row strong { min-width: 2rem; text-align: center; font-size: 1.05rem; }
-.annotate-row { display: flex; gap: .5rem; }
-.annotate-row input { flex: 1; padding: .35rem .5rem; border: 1px solid #bbb; border-radius: 6px; }
-
 /* GM-run table creation + GM panel */
 .gm-create { margin-top: .5rem; font-size: .9rem; }
 .gm-create input[type="text"] { padding: .35rem .5rem; border: 1px solid #bbb; border-radius: 6px; }
@@ -749,6 +817,9 @@ body.table-page {
   position: relative;
   flex: 0 0 auto;
   padding: .45rem .6rem;
+  /* Under viewport-fit=cover the shell can also reach the top edge
+     (notch / status-bar area); grow by that inset the same way. */
+  padding-top: calc(.45rem + env(safe-area-inset-top, 0px));
   background: #fff;
   border-bottom: 1px solid #ddd;
   z-index: 40;
@@ -891,6 +962,13 @@ body.table-page {
   align-items: stretch;
   gap: .5rem;
   padding: .45rem .6rem;
+  /* Android PWA (Tyler, 17 Dec 2026): with viewport-fit=cover the
+     shell extends into the gesture/navigation area, and the bar's
+     lower half was clipped under it. The bottom padding grows by
+     the device's safe-area inset; where env() is unsupported or the
+     inset is 0 (desktop, browser tabs) this is exactly the old
+     padding. */
+  padding-bottom: calc(.45rem + env(safe-area-inset-bottom, 0px));
   background: #fff;
   border-top: 1px solid #ddd;
 }
@@ -933,6 +1011,10 @@ body.table-page {
   left: 0; right: 0; bottom: 0;
   max-height: 84vh;
   max-height: 84dvh;
+  /* Same safe-area rule as the chat bar: the sheet is fixed to the
+     bottom edge, so its lowest content (the Log composer) must clear
+     the device's gesture/navigation area too. */
+  padding-bottom: env(safe-area-inset-bottom, 0px);
   background: #f6f4ef;
   border-top: 1px solid #ccc;
   border-radius: 16px 16px 0 0;
@@ -942,6 +1024,13 @@ body.table-page {
   flex-direction: column;
 }
 .sheet[hidden] { display: none; }
+/* The sheet's three views are switched by the hidden property
+   (applySheet in app.js), but .side-panel's display:flex above
+   overrides the UA [hidden] rule — so each view needs its own
+   explicit rule, the same pattern as .sheet[hidden] itself. */
+#sheet-admin-view[hidden] { display: none; }
+#sheet-table-view[hidden] { display: none; }
+#sheet-log-view[hidden] { display: none; }
 .sheet-head {
   flex: 0 0 auto;
   display: flex;

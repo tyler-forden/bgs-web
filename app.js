@@ -38,7 +38,7 @@ import {
   pollIntervalMs,
   pollWaitMs,
   streakGrows,
-  shouldPollOnReturn,
+  syncWakeDecision,
   hasSubmittedTurnAwaiting,
   mergeLedgerEntries,
   endTurnToasts,
@@ -78,6 +78,7 @@ import {
   dieFaceLabel,
 } from './render.js';
 import { createBoardEnv } from './boardenv.js';
+import { wireMenu } from './menu.js';
 import { createAccordion, applyAccordion } from './accordion.js';
 
 const $ = (sel) => document.querySelector(sel);
@@ -93,6 +94,14 @@ let lastPendingVersion = 0; // server counter for pending changes (GM tables)
 let noChangeStreak = 0; // consecutive no-change polls (drives the backoff)
 let lastPointerAt = 0; // ms of the last pointer activity on the page (0 = none yet)
 let lastPollAt = 0; // ms when the last poll actually ran (0 = none yet)
+// Sync-loop bookkeeping for the wake rules (web/polling.js): the live
+// /sync request ({ startedAt, controller } or null), when the last one
+// settled, and the single-flight guard — a poll run never overlaps
+// another; a non-forced call during a run just queues one more run.
+let syncFlight = null;
+let lastSyncDoneAt = 0; // ms when the last /sync request settled (0 = never)
+let pollRunning = false;
+let pollAgain = false;
 let pickedUp = null; // { kind:'piece', pieceId } | { kind:'spawn', supplyId }
 let pollTimer = null;
 // Optimistic moves (open tables + the GM's own moves): actions applied
@@ -304,10 +313,14 @@ function openTable(id) {
 // stays at the base interval and their streak does not grow (Tyler,
 // 15 Dec 2026 — the stretch is for a page nobody is looking at). A
 // hidden tab pauses polling outright. Returning to the page — tab
-// visible again, window refocused, or the pointer coming back after a
-// quiet spell — polls immediately and resets the backoff when the last
-// poll is more than a few seconds old, rather than waiting out a
-// stretched interval. poll() reschedules itself after every run with
+// visible again, window refocused, a pageshow after a bfcache
+// restore, or the pointer coming back after a quiet spell — wakes the
+// loop (wakeSync below): it polls immediately and resets the backoff
+// when the last completed sync is more than a few seconds old, rather
+// than waiting out a stretched interval, and a sync request a
+// backgrounded phone browser suspended past the stale line is aborted
+// and re-issued on the spot — a tap does the same for a page that
+// never left. poll() reschedules itself after every run with
 // the interval the CURRENT situation calls for, so when the turn
 // marker moves to me the cadence adapts on the next cycle. My own
 // actions still refresh immediately (act() calls poll() directly,
@@ -350,18 +363,34 @@ function schedulePoll() {
   );
 }
 
-// Returning to the page: if the last poll is more than a few seconds
-// old, poll right away and reset the backoff — never wait out a
-// stretched interval with fresh eyes on the board. If a poll ran just
-// now, simply re-arm the timer (a hidden tab disarmed it).
-function pollOnReturn() {
+// Returning to the page — or tapping it: wake the sync loop. The
+// decision (web/polling.js, syncWakeDecision) reads the loop's
+// bookkeeping: a sync request still genuinely live is left alone; one
+// a backgrounded phone browser suspended past the stale line is
+// aborted and re-issued on the spot (its run unwinds through its
+// finally, which re-arms the timer — never a second loop); with
+// nothing in flight, a page return polls when the last completed sync
+// is more than a few seconds old, a tap only once it is genuinely
+// stale. A wake that finds the loop healthy just re-arms the timer
+// (a hidden tab disarmed it).
+function wakeSync(eager) {
   if (!tableId || document.hidden) return;
-  if (!shouldPollOnReturn(Date.now(), lastPollAt)) {
+  const decision = syncWakeDecision(Date.now(), {
+    inFlightSinceMs: syncFlight ? syncFlight.startedAt : null,
+    lastSyncDoneMs: lastSyncDoneAt,
+    eager,
+  });
+  if (decision === 'leave') {
     schedulePoll();
     return;
   }
+  if (decision === 'restart' && syncFlight) syncFlight.controller.abort();
   noChangeStreak = 0;
   poll().catch(() => {});
+}
+
+function pollOnReturn() {
+  wakeSync(true);
 }
 
 document.addEventListener('visibilitychange', () => {
@@ -370,7 +399,12 @@ document.addEventListener('visibilitychange', () => {
 document.addEventListener('focus', pollOnReturn);
 if (typeof window !== 'undefined' && window.addEventListener) {
   window.addEventListener('focus', pollOnReturn);
+  // pageshow is the bfcache signal: a phone browser restoring the
+  // page from its back/forward cache may fire neither visibility nor
+  // focus, but it always fires pageshow.
+  window.addEventListener('pageshow', pollOnReturn);
 }
+document.addEventListener('pageshow', pollOnReturn);
 
 // Pointer activity, throttled to one write per 250ms so a pointermove
 // storm costs nothing: the timestamp is the engagement signal for the
@@ -387,10 +421,26 @@ function notePointerActivity() {
   lastPointerAt = now;
   pollOnReturn();
 }
+
+// A tap (Tyler, 16 Dec 2026): the fallback wake for a page that never
+// left — the finger lands, and if the sync loop has gone stale (no
+// completed sync for a while, or a request hanging past the stale
+// line) the tap restarts it. It has its own listener because a pan on
+// the canvas begins with pointerdown and may never produce a click.
+// A healthy loop ignores taps entirely, so ordinary play — which is
+// all taps — never churns it.
+function notePointerDown() {
+  const now = Date.now();
+  if (now - lastPointerWrite >= 250) {
+    lastPointerWrite = now;
+    lastPointerAt = now;
+  }
+  wakeSync(false);
+}
 for (const target of [document, document.body]) {
   if (!target || !target.addEventListener) continue;
   target.addEventListener('pointermove', notePointerActivity);
-  target.addEventListener('pointerdown', notePointerActivity);
+  target.addEventListener('pointerdown', notePointerDown);
   target.addEventListener('click', notePointerActivity);
 }
 
@@ -400,6 +450,20 @@ async function poll(opts = {}) {
   // visible again fires a poll immediately via the listener above. A
   // FORCED poll (the failure resync) always runs.
   if (!opts.force && document.hidden) return;
+  // Single flight: a poll run never overlaps another. A non-forced
+  // call during a run (the timer, a wake, an action's refresh) queues
+  // exactly one follow-up run instead of racing the live one's
+  // watermark commits; the follow-up starts the moment the live run
+  // settles, with fresh watermarks, so nothing it was called for is
+  // lost. A forced resync (the failure-recovery paths, which await
+  // it) still runs at once, as before — it does not own the guard, so
+  // it can neither clear the flag nor consume the queue early.
+  if (pollRunning && !opts.force) {
+    pollAgain = true;
+    return;
+  }
+  const ownsRun = !pollRunning;
+  pollRunning = true;
   try {
     // While my own optimistic moves are unconfirmed, a background poll
     // must not swap the state out from under them — each move's own
@@ -413,11 +477,25 @@ async function poll(opts = {}) {
     const prevSeq = lastSeq;
     lastPollAt = Date.now();
     // A forced poll asks for everything (since=-1): the server returns
-    // the full ledger and the client replaces what it holds.
-    const sync = await api(
-      'GET',
-      `/api/tables/${tableId}/sync?since=${opts.force ? -1 : lastEventCount}&pv=${lastPendingVersion}${user}`
-    );
+    // the full ledger and the client replaces what it holds. The
+    // request is tracked as the loop's live flight: the wake rules
+    // read its age, and a wake that finds it stalled aborts it — the
+    // abort lands here as a throw, no watermark moves, and this run's
+    // finally re-arms the loop alongside the wake's fresh run.
+    const flight = { startedAt: Date.now(), controller: new AbortController() };
+    syncFlight = flight;
+    let sync;
+    try {
+      sync = await api(
+        'GET',
+        `/api/tables/${tableId}/sync?since=${opts.force ? -1 : lastEventCount}&pv=${lastPendingVersion}${user}`,
+        undefined,
+        { signal: flight.controller.signal }
+      );
+    } finally {
+      if (syncFlight === flight) syncFlight = null;
+      lastSyncDoneAt = Date.now();
+    }
     if (!sync.changed) {
       // Nothing the page renders has moved: no download, no render —
       // just a longer wait next time. An ENGAGED viewer (pointer
@@ -474,7 +552,24 @@ async function poll(opts = {}) {
     notifyEndTurnSignals(sync.events || [], prevSeq);
     maybeStartPlayback();
   } finally {
-    schedulePoll();
+    if (!ownsRun) {
+      schedulePoll();
+    } else {
+      pollRunning = false;
+      if (pollAgain) {
+        // A call queued behind this run: run it now, with the
+        // watermarks this run just committed. Hidden tabs stay
+        // paused — the queue is dropped and the return wake covers it.
+        pollAgain = false;
+        if (!document.hidden) {
+          poll().catch(() => {});
+        } else {
+          schedulePoll();
+        }
+      } else {
+        schedulePoll();
+      }
+    }
   }
 }
 
@@ -1113,6 +1208,15 @@ function draftGateError(type) {
   if (mineAwaiting) {
     return 'your previous turn is still waiting for GM approval — you cannot add movements until the GM approves or rejects it';
   }
+  // A declared winner ends the game (the GM sets the `winner` marker
+  // through their own path when the game ends): the gate speaks of
+  // the result, not of a turn nobody has been passed — the old
+  // not-passed-play line under a finished game read as something
+  // stuck (Tyler, 16 Dec 2026).
+  const winner = summary.markers.winner;
+  if (winner) {
+    return `the game is over — ${winner} wins`;
+  }
   const current = summary.markers.current_turn;
   if (!current) {
     return 'the GM has not passed play to anyone yet — no movements until the GM sets whose turn it is';
@@ -1340,10 +1444,6 @@ document.addEventListener('keydown', (e) => {
 // Actions — generic movements only
 // ---------------------------------------------------------------------------
 
-// Replay is view-only, so it is wired directly rather than through
-// act() (which would cancel the very playback the button starts).
-$('#replay-turn').addEventListener('click', () => replayLastTurn());
-
 // The End turn / Submit turn flow — one implementation, two buttons:
 // the Table sheet's copy and the floating canvas cluster's copy (the
 // canvas-evolution shell, below) both run exactly this.
@@ -1404,22 +1504,6 @@ $('#undo-turn').addEventListener('click', () =>
   act(async () => {
     await settleOptimistic();
     await api('POST', `/api/tables/${tableId}/undo`, { actor: username });
-  })
-);
-
-$('#add-annotation').addEventListener('click', () =>
-  act(async () => {
-    const text = $('#annotation-text').value.trim();
-    if (!text) throw new Error('write the annotation first');
-    // A player's annotation on a GM table is part of their turn: it
-    // joins the local draft and is submitted with it. Everywhere else
-    // it lands immediately, as before.
-    if (draftMode()) {
-      draftAction('annotation', { text });
-    } else {
-      await sendAction('annotation', { text });
-    }
-    $('#annotation-text').value = '';
   })
 );
 
@@ -1532,7 +1616,7 @@ function completeMove(drag, to) {
 // The table screen is a fixed shell: slim header (hamburger, game
 // name, turn pill), the canvas filling the rest, and a chat bar along
 // the bottom. The old side panel lives in a bottom SHEET that pops up
-// over the canvas (Table / Chat / Ledger tabs); the turn actions
+// over the canvas (Admin / Table / Log tabs); the turn actions
 // float on the canvas itself, grouped with the zoom controls, when
 // the table has a canvas — a table with no board keeps them in the
 // sheet, as before. The legend strip sits on the canvas (overlaid at
@@ -1575,23 +1659,40 @@ floatDiscardDraft.type = 'button';
 floatDiscardDraft.id = 'float-discard-draft';
 floatDiscardDraft.textContent = 'Discard';
 floatDiscardDraft.addEventListener('click', discardDraft);
-clusterEl.append(floatDraftUndo, floatDraftRedo, floatDiscardDraft, floatEndTurn);
+// Replay last turn rides in the cluster too, as a rewind arrow beside
+// the zoom controls (Tyler, 16 Dec 2026): it left the sheet's Table
+// view — replay is a canvas act, watched on the board it replays.
+// Wired directly rather than through act(), like the sheet button
+// before it: replay is view-only, and act() would cancel the very
+// playback the button starts.
+const floatReplay = document.createElement('button');
+floatReplay.type = 'button';
+floatReplay.id = 'float-replay-turn';
+floatReplay.textContent = '↺';
+floatReplay.title = 'Replay last turn';
+floatReplay.setAttribute('aria-label', 'Replay last turn');
+floatReplay.addEventListener('click', () => replayLastTurn());
+clusterEl.append(floatDraftUndo, floatDraftRedo, floatDiscardDraft, floatEndTurn, floatReplay);
 
 // --- The bottom sheet ---------------------------------------------------------
-// One sheet, three views. It is page chrome, not board: render()
-// refreshes its contents but never its open/closed state or the
-// chosen view — those are the reader's, kept here.
+// One sheet, three views (Tyler, 16 Dec 2026): Admin (the GM's manual
+// tools), Table (info, seats, counters) and Log (chat and the ledger
+// as ONE stream, split only by its All / Chat only / Ledger only
+// filter — the old Chat and Ledger tabs were the same list twice).
+// It is page chrome, not board: render() refreshes its contents but
+// never its open/closed state or the chosen view — those are the
+// reader's, kept here.
 
 let sheetOpen = false;
-let sheetView = 'table'; // 'table' | 'chat' | 'ledger'
+let sheetView = 'table'; // 'admin' | 'table' | 'log'
 
 function applySheet() {
   $('#sheet').hidden = !sheetOpen;
   $('#sheet-scrim').hidden = !sheetOpen;
+  $('#sheet-admin-view').hidden = sheetView !== 'admin';
   $('#sheet-table-view').hidden = sheetView !== 'table';
-  $('#sheet-chat-view').hidden = sheetView !== 'chat';
-  $('#sheet-ledger-view').hidden = sheetView !== 'ledger';
-  for (const view of ['table', 'chat', 'ledger']) {
+  $('#sheet-log-view').hidden = sheetView !== 'log';
+  for (const view of ['admin', 'table', 'log']) {
     const btn = $(`#sheet-tab-${view}`);
     if (btn) {
       btn.classList.toggle('active', view === sheetView);
@@ -1611,12 +1712,12 @@ function closeSheet() {
   applySheet();
 }
 
-for (const view of ['table', 'chat', 'ledger']) {
+for (const view of ['admin', 'table', 'log']) {
   $(`#sheet-tab-${view}`).addEventListener('click', () => openSheet(view));
 }
 $('#sheet-close').addEventListener('click', closeSheet);
 $('#sheet-scrim').addEventListener('click', closeSheet);
-$('#chat-bar-open').addEventListener('click', () => openSheet('chat'));
+$('#chat-bar-open').addEventListener('click', () => openSheet('log'));
 $('#chat-bar-table').addEventListener('click', () => openSheet('table'));
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && sheetOpen) closeSheet();
@@ -2030,9 +2131,10 @@ function render() {
   floatDraftUndo.disabled = !hasDraft;
   floatDraftRedo.disabled = !(draft && draft.redoStack.length > 0);
   floatDiscardDraft.disabled = !hasDraft;
-  // Replay last turn: available to any viewer whenever a completed
-  // turn cycle exists — but never over a local draft.
-  $('#replay-turn').disabled = hasDraft || !lastTurnRange();
+  // Replay last turn: the cluster's rewind arrow — available to any
+  // viewer whenever a completed turn cycle exists, but never over a
+  // local draft.
+  floatReplay.disabled = hasDraft || !lastTurnRange();
 
   // Passing the turn by hand is the GM's job on a GM table.
   $('#pass-turn').hidden = summary.gmMode && username !== summary.gmUsername;
@@ -2067,7 +2169,10 @@ function render() {
     countersEl.appendChild(counterRowEl(counter, env, vs.seats));
   }
 
-  // --- Game master block (GM-run tables only) -------------------------------------
+  // --- Admin view: the Game master block (GM-run tables only) ---------------------
+  // The Admin tab is the GM section's home now; on an open table it
+  // carries only the nothing-to-administer note.
+  $('#admin-empty').hidden = summary.gmMode;
   const gmBlock = $('#gm-block');
   gmBlock.hidden = !summary.gmMode;
   if (summary.gmMode) {
@@ -2119,21 +2224,24 @@ function render() {
       btn.setAttribute('aria-pressed', String(view === ledgerView));
     }
   }
+  // Display order is NEWEST FIRST (Tyler, 16 Dec 2026): the latest
+  // entry sits at the top of the list, no scrolling to reach it. This
+  // is display only — `entries` itself stays in seq order (playback,
+  // the merges and the GM's reads all depend on it); each view renders
+  // a reversed copy of its filtered entries.
   const ledgerEl = $('#ledger');
   ledgerEl.innerHTML = '';
-  for (const entry of filterLedgerEntries(entries, ledgerView)) {
+  for (const entry of [...filterLedgerEntries(entries, ledgerView)].reverse()) {
     ledgerEl.appendChild(ledgerEntryEl(entry));
   }
-  ledgerEl.scrollTop = ledgerEl.scrollHeight;
+  ledgerEl.scrollTop = 0;
 
-  // --- Chat: the sheet's chat view and the bottom bar's latest line -------
+  // --- Chat: the bottom bar's latest line -----------------------------------
+  // Chat lives in the Log stream above (the 'chat' filter is its
+  // chat-only cut); the bar's latest line still reads the newest
+  // message (the last chat entry in seq order, unaffected by the
+  // list's newest-first display reversal).
   const chatEntries = filterLedgerEntries(entries, 'chat');
-  const chatLedgerEl = $('#chat-ledger');
-  chatLedgerEl.innerHTML = '';
-  for (const entry of chatEntries) {
-    chatLedgerEl.appendChild(ledgerEntryEl(entry));
-  }
-  chatLedgerEl.scrollTop = chatLedgerEl.scrollHeight;
   const lastChat = chatEntries[chatEntries.length - 1];
   const lastAction = lastChat && lastChat.actions[lastChat.actions.length - 1];
   $('#chat-bar-latest').textContent = lastAction
@@ -2143,41 +2251,19 @@ function render() {
 
 // ---------------------------------------------------------------------------
 // Hamburger menu — New game, the gallery, the Games list, the Game
-// lab, Join a game, Change name
+// lab, Join a game, the API token page, Change name
 // ---------------------------------------------------------------------------
 // Just links now. The list of games used to be fetched and rendered
 // inline here; it outgrew the menu, so it lives on its own page
 // (/games.html — every table, most recently active first, in its
 // management form with the delete controls) and the menu links to it.
 // The Game lab (/lab.html) is the game-testing framework's registry.
+// The menu itself is the SHARED one (web/menu.js): every page
+// carries the same markup and this same wiring, so navigation is
+// identical everywhere; the table page only adds its live table id
+// for the Change name link.
 
-const menuEl = $('#menu');
-const menuBtn = $('#menu-btn');
-
-function closeMenu() {
-  menuEl.hidden = true;
-}
-
-menuBtn.addEventListener('click', (e) => {
-  e.stopPropagation();
-  // Change name goes to the name page in edit mode, carrying the
-  // current table so saving lands back here (username changing lives
-  // in this menu now — the header carries no name field any more).
-  const changeName = $('#menu-change-name');
-  if (changeName) {
-    changeName.setAttribute(
-      'href',
-      `/name.html?edit=1${tableId ? `&table=${encodeURIComponent(tableId)}` : ''}`
-    );
-  }
-  menuEl.hidden = !menuEl.hidden;
-});
-document.addEventListener('click', (e) => {
-  if (!menuEl.hidden && !menuEl.contains(e.target)) closeMenu();
-});
-document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') closeMenu();
-});
+wireMenu({ getTableId: () => tableId });
 
 // Join automatically if the URL already names a table (shared link / refresh).
 if (tableId && !nameGated) openTable(tableId);

@@ -12,6 +12,10 @@
 // table page's menu links here with ?edit=1, which shows the form
 // (prefilled with the saved name) instead of forwarding.
 
+import { wireMenu } from './menu.js';
+
+wireMenu();
+
 const params = new URLSearchParams(location.search);
 const tableId = params.get('table') || null;
 const editing = params.has('edit');

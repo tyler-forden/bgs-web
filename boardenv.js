@@ -28,6 +28,18 @@
 import { BOARD_UNIT } from './render.js';
 import { fitTransform, zoomAt, panBy, transformCss } from './boardview.js';
 
+// Zoom responsiveness (Tyler, 16 Dec 2026 — "the canvas zoom is too
+// sensitive, dial it back a fair bit"): every gesture now moves at
+// HALF its old logarithmic rate, so zooming feels deliberate rather
+// than jumpy. The wheel step is √1.12 ≈ 1.06 per notch (was 1.12),
+// the buttons' step is √1.25 ≈ 1.12 per click (was 1.25), and a
+// pinch applies the square root of the finger-spread ratio (was the
+// ratio itself). The zoom RANGE is unchanged (boardview's MIN_SCALE
+// / MAX_SCALE still clamp every step).
+export const WHEEL_ZOOM_STEP = 1.06;
+export const BUTTON_ZOOM_STEP = 1.12;
+export const PINCH_ZOOM_EXPONENT = 0.5;
+
 export function createBoardEnv() {
   const views = new Map(); // boardId -> { t: {tx,ty,scale}, fitted }
   const live = new Map(); //  boardId -> { vp, surface, board }
@@ -83,7 +95,7 @@ export function createBoardEnv() {
     vp.addEventListener('wheel', (ev) => {
       ev.preventDefault();
       const rect = vp.getBoundingClientRect();
-      st.t = zoomAt(st.t, ev.deltaY < 0 ? 1.12 : 1 / 1.12, ev.clientX - rect.left, ev.clientY - rect.top);
+      st.t = zoomAt(st.t, ev.deltaY < 0 ? WHEEL_ZOOM_STEP : 1 / WHEEL_ZOOM_STEP, ev.clientX - rect.left, ev.clientY - rect.top);
       apply(id);
     }, { passive: false });
 
@@ -135,7 +147,7 @@ export function createBoardEnv() {
           // then follow the midpoint's own movement as a pan.
           const rect = vp.getBoundingClientRect();
           const zoomed = zoomAt(
-            pinch.t, dist / pinch.dist,
+            pinch.t, Math.pow(dist / pinch.dist, PINCH_ZOOM_EXPONENT),
             pinch.midX - rect.left, pinch.midY - rect.top
           );
           st.t = panBy(zoomed, midX - pinch.midX, midY - pinch.midY);
@@ -194,8 +206,8 @@ export function createBoardEnv() {
   return {
     // The render-env fields.
     boardTransform: (id) => state(id).t,
-    zoomIn: (id) => zoomBy(id, 1.25),
-    zoomOut: (id) => zoomBy(id, 1 / 1.25),
+    zoomIn: (id) => zoomBy(id, BUTTON_ZOOM_STEP),
+    zoomOut: (id) => zoomBy(id, 1 / BUTTON_ZOOM_STEP),
     zoomFit: (id) => { fit(id); },
     // Direct access for the pages' mount passes.
     mount,

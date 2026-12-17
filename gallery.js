@@ -21,6 +21,7 @@
 
 import { computeGhosts } from './ghost.js';
 import { createBoardEnv } from './boardenv.js';
+import { wireMenu } from './menu.js';
 import { createRuntime, appendAction, summarize, rollDiceInZone } from './engine.js';
 import {
   pieceEl,
@@ -160,6 +161,8 @@ const gmSummary = {
 // with this env; mountBoards() then mounts every viewport (and runs
 // again on each tab switch, when a hidden panel becomes measurable).
 // ---------------------------------------------------------------------------
+
+wireMenu();
 
 const boardEnv = createBoardEnv();
 const boardEnvFields = {

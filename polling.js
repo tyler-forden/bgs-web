@@ -76,6 +76,39 @@ export function shouldPollOnReturn(nowMs, lastPollAtMs) {
   return nowMs - lastPollAtMs >= RETURN_POLL_AFTER_MS;
 }
 
+// Waking the sync loop (Tyler, 16 Dec 2026 — mobile especially): a
+// phone browser suspends a backgrounded tab's timers AND its in-flight
+// requests, so on return the page can sit stale on a sync request that
+// will never settle, long past the point where the armed timer would
+// have caught up. The wake signals (the tab visible again, the window
+// refocused, a pageshow after a bfcache restore, or a plain tap) all
+// ask the same question of the loop's bookkeeping: is a request live,
+// and is anything the page holds still fresh? A request older than
+// SYNC_STALE_MS with no answer is treated as stalled — the caller
+// aborts it and re-issues at once; a request younger than that is
+// genuinely live and is left alone; with nothing in flight, the last
+// COMPLETED sync's age decides (eagerly for page returns — the
+// RETURN_POLL_AFTER_MS rule above — and only past the stale line for
+// a tap, so ordinary taps during play never churn the loop).
+export const SYNC_STALE_MS = 10000;
+
+// state = {
+//   inFlightSinceMs,  // when the live sync request was issued, or null
+//   lastSyncDoneMs,   // when the last sync request settled (0 = never)
+//   eager,            // page-return signal (true) vs a tap (false)
+// }
+// Returns 'leave' (the loop is healthy — do nothing), 'poll' (issue a
+// sync now) or 'restart' (abort the stalled request, then re-issue).
+export function syncWakeDecision(nowMs, state) {
+  if (!state) return 'poll';
+  if (state.inFlightSinceMs != null) {
+    return nowMs - state.inFlightSinceMs > SYNC_STALE_MS ? 'restart' : 'leave';
+  }
+  const doneAge = state.lastSyncDoneMs ? nowMs - state.lastSyncDoneMs : Infinity;
+  const threshold = state.eager ? RETURN_POLL_AFTER_MS : SYNC_STALE_MS;
+  return doneAge > threshold ? 'poll' : 'leave';
+}
+
 // view = {
 //   gmMode,          // is this a GM-run table?
 //   gmUsername,      // the GM's username (GM tables)
