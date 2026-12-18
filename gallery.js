@@ -14,13 +14,17 @@
 // mirror the real setups' components and placements.
 //
 // The fixtures are inert: no server calls, no table is touched, and the
-// buttons do nothing. One exception, labelled where it sits: the dice
+// buttons do nothing. Two exceptions, labelled where they sit: the dice
 // cup's Roll button genuinely rolls — it drives the shared engine in
 // the page (the same roll operation the server runs), so the dice
-// behave here exactly as they do on a live table.
+// behave here exactly as they do on a live table — and the Railroad
+// Ink scenes are live in the page (tap a tile for its real toolbar,
+// drag tiles between zones; the state is the scene's own and resets
+// when the page reloads).
 
 import { computeGhosts } from './ghost.js';
 import { createBoardEnv } from './boardenv.js';
+import { createSplitPanes } from './splitview.js';
 import { wireMenu } from './menu.js';
 import { createRuntime, appendAction, summarize, rollDiceInZone } from './engine.js';
 import {
@@ -32,6 +36,8 @@ import {
   scorecardSum,
   scorecardSumText,
   boardComponentEl,
+  boardColorOf,
+  CANVAS_DEFAULT,
   ghostLegend,
   statusText,
   seatRowEl,
@@ -42,6 +48,7 @@ import {
   gmInfoText,
   pendingEntryEl,
   ledgerEntryEl,
+  isDieData,
 } from './render.js';
 
 const $ = (sel) => document.querySelector(sel);
@@ -174,7 +181,7 @@ const boardEnvFields = {
 };
 const galleryBoards = new Map(); // board instance id -> board component
 let boardSeq = 0;
-function boardEl(board, components, view) {
+function boardEl(board, components, view, extraEnv) {
   // Every RENDERED board is its own instance. The board environment
   // (web/boardenv.js) keeps one view state and one live viewport per
   // board id — the contract the live table honours by having exactly
@@ -193,10 +200,23 @@ function boardEl(board, components, view) {
   // board, and no fixture declares at.board.
   const inst = { ...board, id: `${board.id}~${++boardSeq}` };
   galleryBoards.set(inst.id, inst);
-  return boardComponentEl(inst, components, view, boardEnvFields);
+  // extraEnv lets ONE board carry local interaction wiring (the
+  // Railroad Ink scenes' toolbar and drags) without changing the
+  // shared, inert env every other gallery board renders with.
+  return boardComponentEl(inst, components, view,
+    extraEnv ? { ...boardEnvFields, ...extraEnv } : boardEnvFields);
 }
 function mountBoards() {
   boardEnv.mountAll(document, galleryBoards);
+}
+
+// Split-view stories (the Splendor draft) register their pane sets'
+// mount here: a pane camera defers its fit until its viewport can be
+// measured, exactly like a board, so a tab switch re-mounts them
+// alongside the boards.
+const splitMountFns = [];
+function mountSplitPanes() {
+  for (const fn of splitMountFns) fn();
 }
 
 // ---------------------------------------------------------------------------
@@ -212,6 +232,7 @@ const TABS = [
   { id: 'tic-tac-toe', label: 'Tic-tac-toe' },
   { id: 'splendor', label: 'Splendor' },
   { id: 'ninety-nine', label: 'Ninety-nine' },
+  { id: 'railroad-ink', label: 'Railroad Ink' },
 ];
 const tabPanels = {};
 const tabButtons = {};
@@ -224,6 +245,7 @@ function showTab(id) {
   // measured, so its boards deferred their fit; now it is visible,
   // mount again (idempotent) so they fit and wire like a live table's.
   mountBoards();
+  mountSplitPanes();
 }
 for (const tab of TABS) {
   const btn = document.createElement('button');
@@ -674,6 +696,15 @@ section('components', 'Counter', 'A resource tracker (this one is Gold). Plus an
   sec.appendChild(p);
 });
 
+// DRAFT — scorecard fold (Tyler reviewing, 18 Dec 2026): the proposed
+// STARTING state for a card's fold — folded on narrow screens (the
+// stylesheet's phone breakpoint, 640px), expanded on wider ones. The
+// gallery passes it to the real builder as env.scorecardOpen; the
+// live table does NOT — its cards start expanded — until Tyler
+// approves this draft.
+const scorecardDraftOpen = () =>
+  !(typeof window !== 'undefined' && typeof window.innerWidth === 'number' && window.innerWidth <= 640);
+
 // Scorecard — a plain fixture (not a runtime like the dice cup): the
 // grid is built by the real scorecardEl over fixture data shaped like
 // a live summary's component, and edits stay LOCAL to this page —
@@ -682,7 +713,7 @@ section('components', 'Counter', 'A resource tracker (this one is Gold). Plus an
 // On a live table the same edit is a scorecard_cell_set MOVEMENT: it
 // lands in the ledger, and on a GM table it is part of the turn the
 // player submits for approval.
-section('components', 'Scorecard', 'A grid of fillable text cells: the declared rows run down the left and each seat gets a column — a claimed seat shows its username (Tyler), an unclaimed one its label (Player 2). Cells hold free text (the dash in Chance is just text; it counts as 0). A row may declare a hint — a short explanation of what the row scores, shown quietly under its label, as Chance does here. The Total row is a SUM row: not editable, computed at display time from the numeric cells above it in each column — the state stores no totals. On a live table, committing a cell is a recorded movement; here, edits are local to this fixture and the Total re-sums as you type.', (sec) => {
+section('components', 'Scorecard', 'A grid of fillable text cells: the declared rows run down the left and each seat gets a column — a claimed seat shows its username (Tyler), an unclaimed one its label (Player 2). Cells hold free text (the dash in Chance is just text; it counts as 0). A row may declare a hint — a short explanation of what the row scores, shown quietly under its label, as Chance does here. The Total row is a SUM row: not editable, computed at display time from the numeric cells above it in each column — the state stores no totals. On a live table, committing a cell is a recorded movement; here, edits are local to this fixture and the Total re-sums as you type. DRAFT (under review): the card\u2019s header is a fold toggle — tap it and the whole body folds away under the bar, leaving just the header; this draft starts the card folded on narrow screens and expanded on wide ones.', (sec) => {
   const card = {
     kind: 'scorecard', id: 'fixture-scores', label: 'Scores',
     rows: [
@@ -698,6 +729,7 @@ section('components', 'Scorecard', 'A grid of fillable text cells: the declared 
     { id: 'P2', label: 'Player 2', username: null },
   ];
   const el = scorecardEl(card, { seats }, {
+    scorecardOpen: () => scorecardDraftOpen(),
     scorecardCellSet: (c, row, seat, text) => {
       if (text === '') {
         if (card.cells[row]) delete card.cells[row][seat];
@@ -866,6 +898,31 @@ section('components', 'Board canvas — a player gem pool', 'Splendor held gems 
   });
   sec.appendChild(boardEl(poolBoard, [poolBoard, poolZone, poolBank],
     makeView(poolPieces, [], 'Tyler')));
+});
+
+section('components', 'Board canvas — the canvas colour', 'The surface is the setup\'s mat: a setup declares its canvas colour as `canvasColor` — and may add a `canvasImage`, an image painted over the canvas itself — and the surface, and everything behind the canvas, paints in the colour, so the whole screen reads as one continuous table surface. Undeclared, the canvas is cream — the colour the boards have always rendered in. Left: the same small board with no colour declared. Right: the same board under a setup declaring a deep red canvas. A game sets its mat in the setup editor\'s header — the declaration is the setup\'s, not the board\'s, so it survives deleting the board. (A board `color` written before the move is still read as a fallback under the setup colour.)', (sec) => {
+  const colourBoard = { kind: 'board', id: 'canvas-colour', label: 'Canvas', width: 8, height: 4 };
+  const colourZone = { kind: 'zone', id: 'g-colour-zone', label: 'Cards', holds: 'card', at: { x: 0.5, y: 0.25, w: 2.5, h: 3.5 } };
+  const colourPieces = {
+    cc1: { ...devCard, id: 'cc1', location: { component: 'g-colour-zone', x: 0.28, y: 0.1 } },
+  };
+  const rowEl = document.createElement('div');
+  rowEl.className = 'story-pair';
+  const cell = (caption, board, extraEnv) => {
+    const c = document.createElement('div');
+    c.className = 'pair-cell';
+    const cap = document.createElement('p');
+    cap.className = 'pair-caption';
+    cap.textContent = caption;
+    c.appendChild(cap);
+    c.appendChild(boardEl(board, [board, colourZone], makeView(colourPieces, [], 'Tyler'), extraEnv));
+    return c;
+  };
+  rowEl.appendChild(cell(`No colour declared — cream (${CANVAS_DEFAULT})`, colourBoard));
+  rowEl.appendChild(cell('Setup colour declared — #7a2233', colourBoard, { canvasColor: '#7a2233' }));
+  rowEl.appendChild(cell('Setup image over the cream default', colourBoard,
+    { canvasImage: "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='8' height='4'><rect width='8' height='4' fill='%237a4a21'/></svg>" }));
+  sec.appendChild(rowEl);
 });
 
 // ---------------------------------------------------------------------------
@@ -1089,13 +1146,13 @@ function spComponents(bank, decks, nobleDeckLeft, pools, prestige) {
     kind: 'zone', id: 'nobles', label: 'Nobles', holds: 'card', title: false,
     at: { x: 2.15, y: 9.05, w: 6, h: 2.9 },
   });
-  // The bought-cards zones carry the config's declared sort order, as in
-  // setups/splendor.json: bonus colour (a no-op inside one colour's own
-  // column), then points, then tier.
-  const boughtSort = [
-    { key: 'bonus.gem', order: ['emerald', 'sapphire', 'ruby', 'diamond', 'onyx'] },
-    'points', 'tier',
-  ];
+  // The bought-cards zones carry the config's declared order, as in
+  // setups/splendor.json: 'arrival' — cards line up in the order they
+  // were bought, the latest purchase at the front of the fan (the
+  // bottom of the cascade, fully visible, cost and all). The fixtures
+  // below insert each column's cards in purchase order, which is the
+  // order an 'arrival' zone renders when the view carries no ledger
+  // ranks, as here.
   const columnOrder = ['diamond', 'sapphire', 'emerald', 'ruby', 'onyx'];
   const bandY = { 2: { pool: 0.5, cards: 2.75 }, 1: { pool: 21.7, cards: 23.95 } };
   for (const p of [1, 2]) {
@@ -1148,7 +1205,7 @@ function spComponents(bank, decks, nobleDeckLeft, pools, prestige) {
       });
       comps.push({
         kind: 'zone', id: `p${p}-cards-${key}`, label: `Player ${p} — ${label} cards`,
-        holds: 'card', fan: 'vertical', sort: boughtSort, title: false, color,
+        holds: 'card', fan: 'vertical', sort: 'arrival', title: false, color,
         at: { x, y: band.cards, w: 2.4, h: 6 },
       });
     });
@@ -1207,7 +1264,9 @@ function spStateSection(name, note, { bank, decks, nobleDeckLeft, pieces, presti
 }
 
 // Mid-game: gems in both pools, cards bought and reserved, one noble gone.
-{
+// Factored as a state builder because the split-view draft story below
+// renders this same position through the pane cameras.
+function spMidGameState() {
   const pieces = {};
   const slots = [
     [3, 'diamond', 4, [['sapphire', 3], ['emerald', 3], ['onyx', 3]]],
@@ -1236,10 +1295,15 @@ function spStateSection(name, note, { bank, decks, nobleDeckLeft, pieces, presti
   // Player 2: one bought card (2) and a noble (3) = 5 prestige, three tokens.
   pieces.mu1 = spCard('mu1', 3, 'diamond', 2, [['emerald', 5], ['sapphire', 3]], 'p2-cards-diamond', false);
   pieces.mu2 = spNoble('mu2', 1, [['emerald', 4], ['ruby', 4]], 'p2-nobles');
-  spStateSection('Mid-game', 'A game under way: Player 1\'s pools hold four tokens (two emerald, a ruby, a gold) and they have bought two cards (3 prestige) with a third reserved; Player 2 has bought one card and taken a noble (5 prestige) — the noble rests in their nobles zone, beneath their gold pool — with three tokens in their pools. The bank shows what has been taken, the face-up slots have refilled with new cards, and one noble has left the row.',
-    { bank: { emerald: 2, sapphire: 2, ruby: 3, diamond: 3, onyx: 4, gold: 4 },
-      decks: { 1: 33, 2: 24, 3: 15 }, nobleDeckLeft: 7, pieces, prestige: [3, 5],
-      pools: { 1: { emerald: 2, ruby: 1, gold: 1 }, 2: { sapphire: 2, diamond: 1 } } });
+  return {
+    bank: { emerald: 2, sapphire: 2, ruby: 3, diamond: 3, onyx: 4, gold: 4 },
+    decks: { 1: 33, 2: 24, 3: 15 }, nobleDeckLeft: 7, pieces, prestige: [3, 5],
+    pools: { 1: { emerald: 2, ruby: 1, gold: 1 }, 2: { sapphire: 2, diamond: 1 } },
+  };
+}
+{
+  const s = spMidGameState();
+  spStateSection('Mid-game', 'A game under way: Player 1\'s pools hold four tokens (two emerald, a ruby, a gold) and they have bought two cards (3 prestige) with a third reserved; Player 2 has bought one card and taken a noble (5 prestige) — the noble rests in their nobles zone, beneath their gold pool — with three tokens in their pools. The bank shows what has been taken, the face-up slots have refilled with new cards, and one noble has left the row.', s);
 }
 
 // Late game: full bought rows, a noble each, thin decks, low bank.
@@ -1276,7 +1340,7 @@ function spStateSection(name, note, { bank, decks, nobleDeckLeft, pieces, presti
     pieces[`lu${i}`] = spCard(`lu${i}`, tier, gem, points, [['ruby', 1]], `p2-cards-${gem}`, false);
   });
   pieces.lu6 = spNoble('lu6', 3, [['onyx', 3], ['ruby', 3], ['emerald', 3]], 'p2-nobles');
-  spStateSection('Late game', 'Near the end: Player 1 has crossed 15 (16 prestige — seven bought cards and a noble) so the final round is triggered; Player 2 sits on 13. The bought cards stand in their colour columns, fanned downward so each card\'s colour and points stay visible at its top; within a column they sit in the zones\' declared sort order (points ascending), and each won noble rests in its owner\'s nobles zone, beneath the gold pool. The decks are thin, the bank is low, and one noble remains unclaimed.',
+  spStateSection('Late game', 'Near the end: Player 1 has crossed 15 (16 prestige — seven bought cards and a noble) so the final round is triggered; Player 2 sits on 13. The bought cards stand in their colour columns, fanned downward so each card\'s colour and points stay visible at its top; within a column they sit in the order they were bought, the latest purchase at the front of the fan — the bottom of the cascade, fully visible, cost and all — and each won noble rests in its owner\'s nobles zone, beneath the gold pool. The decks are thin, the bank is low, and one noble remains unclaimed.',
     { bank: { emerald: 1, sapphire: 0, ruby: 2, diamond: 1, onyx: 2, gold: 1 },
       decks: { 1: 30, 2: 18, 3: 9 }, nobleDeckLeft: 7, pieces, prestige: [16, 13],
       pools: { 1: { emerald: 1, ruby: 1, gold: 1 }, 2: { sapphire: 1, onyx: 1 } } });
@@ -1352,6 +1416,72 @@ function spStateSection(name, note, { bank, decks, nobleDeckLeft, pieces, presti
     { bank: { emerald: 0, sapphire: 1, ruby: 0, diamond: 2, onyx: 1, gold: 0 },
       decks: { 1: 9, 2: 5, 3: 1 }, nobleDeckLeft: 5, pieces, prestige: [25, 23],
       pools: { 1: { emerald: 3, sapphire: 2, onyx: 1, gold: 1 }, 2: { ruby: 2, diamond: 2, sapphire: 1 } } });
+}
+
+// ---------------------------------------------------------------------------
+// DRAFT — canvas split views (Tyler reviewing, 18 Dec 2026): the
+// proposed split rendering of this same table. The declaration below
+// is the one the live Splendor setup would carry — canvas views
+// derived from the setup's own geometry (the main view is the shared
+// strip between the two player frames: nobles, decks, the three tier
+// rows, the bank, the prestige tiles; each player view is exactly
+// its frame's rect) — but it lives ONLY in this story: no live setup
+// declares views yet, so no live table renders this way. The panes
+// are built by the shared split-view module (web/splitview.js) — the
+// same code the live table renders through — over the mid-game
+// position above, so what is judged here is the real rendering:
+// panes flush edge to edge, the main board pane over a player pane
+// bound to both player views (the switcher cycles them; Mine returns
+// to Tyler's area, the viewer here), each pane with its own zoom —
+// the 🔍 in a pane's header hides the zoom clusters — and the frame
+// toggle below switches the demo between a phone shape and a
+// desktop shape (portrait stacks the panes, landscape sits them
+// side by side — the arrangement follows the frame's shape, not
+// its width). Like the other Splendor stories the
+// fixture is inert; on a live table the same panes take drags and
+// taps across panes.
+// ---------------------------------------------------------------------------
+const SP_VIEWS = [
+  { id: 'main', name: 'Main board', rect: { x: 0, y: 8.95, w: 19, h: 12.55 } },
+  { id: 'p1', name: 'Player 1', seat: 'P1', rect: { x: 0, y: 21.5, w: 18.7, h: 8.65 } },
+  { id: 'p2', name: 'Player 2', seat: 'P2', rect: { x: 0, y: 0.3, w: 18.7, h: 8.65 } },
+];
+const SP_SPLIT = { clip: 'hard', panes: [{ views: ['main'] }, { views: ['p1', 'p2'] }] };
+{
+  const s = spMidGameState();
+  section('splendor', 'Split view — mid-game (draft)', 'DRAFT (under review): the mid-game position above, rendered as split views — the proposed way a Splendor table would divide its canvas. The whole board is still there; each pane is a camera onto it. The top pane shows the Main board view (the shared strip: nobles, decks, tiers, bank, prestige tiles); the bottom pane is bound to the two player views and opens on Tyler\'s area — cycle it with the ‹ › switcher to Janelle\'s, and ⌂ Mine brings it back. The panes sit flush, edge to edge, with no framing between them; a pane\'s header is its only chrome, and each view keeps its own zoom (the − / + cluster in the pane\'s corner, Fit to return; the 🔍 in the header hides the clusters). Hard clip: a pane\'s window never leaves its view\'s rect. Each pane\'s box takes its view\'s own shape, so at the Fit zoom the window is exactly the rect — nothing outside the view shows. The toggle switches the frame between a phone shape (portrait — panes stacked) and a desktop shape (landscape — side by side): the arrangement follows the frame\'s shape, not its width. Space the views\' shapes cannot use is filled by the panes enlarging — each pane stretches, aspect exact, until a bound stops it: the frame\'s width, its height, or the panes together filling the axis — and whatever is still left sits at the end over the canvas colour, so the whole frame reads as one table surface. Nothing here is a mock: the panes are the shared split-view module rendering the real board builder, and the declaration above is the exact one proposed for the setup — it is simply not in the setup yet.', (sec) => {
+    const panes = createSplitPanes({
+      views: SP_VIEWS,
+      split: SP_SPLIT,
+      getSeats: () => SP_SEATS,
+      username: 'Tyler',
+      storage: typeof localStorage !== 'undefined' ? localStorage : null,
+      setupId: 'splendor',
+      surfaceColor: boardColorOf(spBoardComp),
+    });
+    const frame = document.createElement('div');
+    frame.className = 'split-story-frame';
+    frame.style.width = '760px';
+    frame.appendChild(panes.build((cameraEnv) => boardEl(spBoardComp,
+      spComponents(s.bank, s.decks, s.nobleDeckLeft, s.pools, s.prestige),
+      makeView(s.pieces, [], 'Tyler', SP_SEATS), cameraEnv)));
+    const controls = document.createElement('div');
+    controls.className = 'split-story-controls';
+    const mkBtn = (label, width) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = label;
+      b.addEventListener('click', () => {
+        frame.style.width = width;
+        panes.mountAll();
+      });
+      return b;
+    };
+    controls.append(mkBtn('Phone shape', '375px'), mkBtn('Desktop shape', '760px'));
+    sec.append(controls, frame);
+    splitMountFns.push(() => panes.mountAll());
+    panes.mountAll();
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1520,6 +1650,705 @@ section('ninety-nine', 'Private hand — an opponent\'s view', 'The SAME hand, r
 
 
 // ---------------------------------------------------------------------------
+// Railroad Ink tab — the layout Tyler approved from this draft
+// (gallery-first: he reviewed these scenes, the art was corrected
+// against his physical board, and the live setup —
+// setups/railroad-ink.json, generated by setups/build-railroad-ink.mjs
+// from this tab's own art generator — was built once against it and
+// launched for playtesting on 17 Dec 2026). The arrangement
+// follows games/railroad-ink/design.md: a shared strip across the top
+// — the dice tray on the left, the Round counter beside it — and the
+// four player boards in a 2×2 grid below. Each board is a seat-titled
+// frame holding, top to bottom, the player's six Special Route tiles,
+// the 7×7 grid of cell zones, and the hand space. The frame declares
+// BACKGROUND ART (the platform's board-background capability, Tyler
+// 17 Dec 2026: "generate background and then map drop zones onto
+// it"): one generated asset per board, in the physical board's
+// spirit — the pale board, the 7×7 grid lines, the 12 Exits drawn
+// OUTSIDE the grid's border, in the half-cell margin the asset leaves
+// around the grid, in their track drawings (Highway amber, Railway
+// steel blue, alternating clockwise from the top-leftmost = Highway,
+// exactly as the brief lists them — Tyler, 17 Dec 2026: the exits sit
+// outside the perimeter, like the physical board's, so a tile placed
+// in an edge cell can never cover one) and the central 3×3 outlined
+// in red. The cell zones are BARE (they declare `bare: true`: no border
+// or background of their own, sharp corners, full-pitch slots with
+// no padding) and map onto that art invisibly — the printed board
+// shows through them, so the 49 cells read as one continuous board,
+// not 49 boxes. The exits and the centre live in the background now:
+// there are no exit stub pieces and no zone tints. (The specials row
+// and the hand are live zones and are NOT part of the background.)
+// The tiles
+// declare `shape: 'square'`: sharp-cornered squares that fill their
+// cell (or stand at their row's height in the specials row and the
+// hand), never round tokens. The tile art is GENERATED here from each
+// pattern's edge definition (Highway a broad amber line with a dashed
+// centre, Railway a steel-blue line with sleeper ticks, a station a
+// solid black square where the routes join; the art is transparent —
+// no tile fill — and every curve is a quarter arc centred on its
+// corner) — one base drawing per pattern; a
+// placed tile's facing / flipped state turns or mirrors it at render,
+// via the piece toolbar, exactly as on a live table. The dice faces
+// carry the same drawings, so what lands in the tray is the tile you
+// will place. The scenes are INTERACTIVE (Tyler, 17 Dec 2026 — he
+// wanted to test the toolbar for real): each scene renders with a
+// gallery-local env, so tapping a tile floats the real piece toolbar
+// and its ⟲ ⟳ ⇋ genuinely re-orient the tile, tiles drag between the
+// hand, the specials row and the grid, and the tray rolls — all in
+// the scene's own state, which starts as the story's fixture and
+// resets when the page reloads. Draft calls Tyler may strike out: a
+// used Special is the tile ON the grid (the specials row keeps the
+// unspent ones), and the tray declares rollBy: 'gm' — its ↻ is the
+// GM's round-start roll and no player ever sees it (the gallery env
+// draws every control; on a live table the gate applies). Three
+// states: fresh, mid-game (round 4), end.
+// ---------------------------------------------------------------------------
+
+const RI_HW = '#e0a458'; // highway amber
+const RI_HW_EDGE = '#8a5a1d';
+const RI_RW = '#6fa8dc'; // railway steel blue
+const RI_RW_EDGE = '#33506e';
+const RI_TILE_BG = '#f4f1e8'; // the pale board colour — the board background's
+// base and the highways' dashed-centreline ink. (Tile art itself no longer
+// paints it as a fill: the tiles are transparent, Tyler 17 Dec 2026.)
+const RI_PT = { N: [50, 2], E: [98, 50], S: [50, 98], W: [2, 50], C: [50, 50] };
+const RI_CORNER = { NE: [100, 0], ES: [100, 100], SW: [0, 100], WN: [0, 0] };
+
+// The geometry of a curve between two adjacent edges: a true
+// quarter circle CENTRED ON THE SHARED CORNER (Tyler, 17 Dec 2026 —
+// an earlier quadratic approximation swept diagonally across the
+// tile and read as turning the wrong way; a corner-centred arc is
+// a quarter-annulus hugging the corner, concave to it). Returns
+// null for non-curve runs (through runs, runs to the centre).
+function riCurveGeom(a, b) {
+  const cornerName = { EN: 'NE', ES: 'ES', SW: 'SW', NW: 'WN' }[[a, b].sort().join('')];
+  if (!cornerName) return null;
+  const [cx, cy] = RI_CORNER[cornerName];
+  const [ax, ay] = RI_PT[a];
+  const [bx, by] = RI_PT[b];
+  return {
+    cx, cy,
+    r: Math.hypot(ax - cx, ay - cy),
+    t1: Math.atan2(ay - cy, ax - cx),
+    t2: Math.atan2(by - cy, bx - cx),
+  };
+}
+
+function riPathFor(a, b) {
+  const [ax, ay] = RI_PT[a];
+  const [bx, by] = RI_PT[b];
+  if (b === 'C' || a === b) return `M ${ax} ${ay} L ${bx} ${by}`;
+  const opp = (a === 'N' && b === 'S') || (a === 'S' && b === 'N') ||
+    (a === 'E' && b === 'W') || (a === 'W' && b === 'E');
+  if (opp) return `M ${ax} ${ay} L ${bx} ${by}`;
+  // Adjacent edges: the corner-centred quarter arc.
+  const curve = riCurveGeom(a, b);
+  const cross = (ax - curve.cx) * (by - curve.cy) - (ay - curve.cy) * (bx - curve.cx);
+  return `M ${ax} ${ay} A ${curve.r} ${curve.r} 0 0 ${cross < 0 ? 0 : 1} ${bx} ${by}`;
+}
+
+// Sleeper ticks for one railway run: across straight runs at fixed
+// fractions of the run; along a curve, radial ticks that follow the
+// corner-centred arc (each tick points at the corner the curve
+// turns around, like the sleepers on the physical tile).
+function riRailTicks(a, b) {
+  let out = '';
+  const curve = riCurveGeom(a, b);
+  if (curve) {
+    let dt = curve.t2 - curve.t1;
+    while (dt > Math.PI) dt -= 2 * Math.PI;
+    while (dt < -Math.PI) dt += 2 * Math.PI;
+    for (const f of [0.3, 0.5, 0.7]) {
+      const t = curve.t1 + dt * f;
+      const c = Math.cos(t);
+      const s = Math.sin(t);
+      out += `<line x1="${curve.cx + (curve.r - 8) * c}" y1="${curve.cy + (curve.r - 8) * s}" x2="${curve.cx + (curve.r + 8) * c}" y2="${curve.cy + (curve.r + 8) * s}" stroke="${RI_RW_EDGE}" stroke-width="3"/>`;
+    }
+    return out;
+  }
+  const [ax, ay] = RI_PT[a];
+  const [bx, by] = RI_PT[b];
+  if (ax === bx || ay === by) {
+    for (const t of [0.28, 0.5, 0.72]) {
+      const x = ax + (bx - ax) * t;
+      const y = ay + (by - ay) * t;
+      out += ax === bx
+        ? `<line x1="${x - 8}" y1="${y}" x2="${x + 8}" y2="${y}" stroke="${RI_RW_EDGE}" stroke-width="3"/>`
+        : `<line x1="${x}" y1="${y - 8}" x2="${x}" y2="${y + 8}" stroke="${RI_RW_EDGE}" stroke-width="3"/>`;
+    }
+  }
+  return out;
+}
+
+// One pass of one run's drawing. A pattern's runs are drawn in
+// passes — every run's dark outline, then every run's fill, then
+// every run's detail (dashed centreline / sleeper ticks) — so
+// where two runs of a pattern meet or cross, the fills merge and
+// the routes read as JOINED (Tyler, 17 Dec 2026: a junction must
+// look like a junction, not one road laid over another).
+function riConnPass(a, b, type, pass) {
+  const d = riPathFor(a, b);
+  if (type === 'H') {
+    if (pass === 'edge') return `<path d="${d}" stroke="${RI_HW_EDGE}" stroke-width="30" fill="none" stroke-linecap="round"/>`;
+    if (pass === 'fill') return `<path d="${d}" stroke="${RI_HW}" stroke-width="24" fill="none" stroke-linecap="round"/>`;
+    return `<path d="${d}" stroke="${RI_TILE_BG}" stroke-width="2.5" fill="none" stroke-dasharray="8 7"/>`;
+  }
+  if (pass === 'edge') return `<path d="${d}" stroke="${RI_RW_EDGE}" stroke-width="13" fill="none" stroke-linecap="round"/>`;
+  if (pass === 'fill') return `<path d="${d}" stroke="${RI_RW}" stroke-width="9" fill="none" stroke-linecap="round"/>`;
+  return riRailTicks(a, b);
+}
+
+function riDrawConn(a, b, type) {
+  return riConnPass(a, b, type, 'edge') + riConnPass(a, b, type, 'fill') + riConnPass(a, b, type, 'detail');
+}
+
+// A pattern whose runs all join (everything except the Overpass):
+// drawn pass by pass so the junctions merge.
+function riDrawJoined(conns) {
+  let out = '';
+  for (const pass of ['edge', 'fill', 'detail']) {
+    for (const [a, b, t] of conns) out += riConnPass(a, b, t, pass);
+  }
+  return out;
+}
+
+// The Highway Crossroads is an INTERSECTION, not an overpass
+// (Tyler, 17 Dec 2026): the two highway bands merge into one
+// junction — both bands' dark outlines first, then both amber
+// fills, a centre disc filleting the junction's inner corners, and
+// both dashed centrelines running unbroken across it, as printed
+// on the physical tile. (Drawing one band over the other made the
+// top road look unconnected — the overpass read, which is reserved
+// for the Overpass tile.)
+function riDrawHighwayCross() {
+  const conns = [['N', 'S', 'H'], ['E', 'W', 'H']];
+  let out = '';
+  for (const [a, b, t] of conns) out += riConnPass(a, b, t, 'edge');
+  out += `<circle cx="50" cy="50" r="24" fill="${RI_HW_EDGE}"/>`;
+  for (const [a, b, t] of conns) out += riConnPass(a, b, t, 'fill');
+  out += `<circle cx="50" cy="50" r="20" fill="${RI_HW}"/>`;
+  for (const [a, b, t] of conns) out += riConnPass(a, b, t, 'detail');
+  return out;
+}
+
+// The Overpass: the railway runs CONTINUOUSLY UNDER the highway
+// (Tyler's correction, 17 Dec 2026). The rail is drawn first, at
+// full length through the tile; the highway band is drawn over it,
+// so the rail is hidden only where the band itself covers it and
+// emerges the other side — the over/under read, routes NOT joined,
+// with no halo and no extra gap. (An earlier drawing stopped the
+// rail short of the band with a real gap on both sides; a gap in
+// the line reads as two dead ends, which is a different route
+// entirely — for the rules, the train goes under the road.)
+function riDrawOverpass(conns) {
+  const rail = conns.find((c) => c[2] === 'R');
+  const road = conns.find((c) => c[2] === 'H');
+  return riDrawConn(rail[0], rail[1], rail[2]) + riDrawConn(road[0], road[1], road[2]);
+}
+
+// One base drawing per pattern, from its edge definition. `conns` are
+// [edgeA, edgeB, 'H'|'R'] runs ('C' = the centre); a station pattern
+// joins its runs at the black station square; an overpass crosses
+// without joining (the railway runs continuously under the highway
+// band — riDrawOverpass); a same-type crossroads (pattern.cross)
+// merges into one junction.
+function riArt(pattern) {
+  let body = '';
+  const conns = pattern.conns;
+  if (pattern.cross) {
+    body += riDrawHighwayCross();
+  } else if (pattern.overpass) {
+    body += riDrawOverpass(conns);
+  } else {
+    body += riDrawJoined(conns);
+  }
+  if (pattern.station) {
+    // A station is a solid black square at the tile's centre, as
+    // printed on the physical board (Tyler, 17 Dec 2026). It used
+    // to be a pale disc carrying a house-like glyph, which read as
+    // an arrow — arrows are for exits and direction, not stations.
+    body += `<rect x="35" y="35" width="30" height="30" fill="#1a1a1a"/>`;
+  }
+  // No tile background fill: the art is TRANSPARENT (Tyler, 17 Dec
+  // 2026) — just the track drawing. On the board the printed board
+  // background shows through a placed tile; on a die, the die's
+  // white body does (the faces read white with the track drawn on).
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">${body}</svg>`;
+  return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
+}
+
+// The 15 route patterns (games/railroad-ink/brief.md, via design.md):
+// the 9 dice routes, then the 6 Special Routes — the STANDARD
+// edition's six, verified against Tyler's physical board on
+// 17 Dec 2026 (brief D7), in the board's own left-to-right order.
+// (An earlier draft carried a different edition's specials — Double
+// Curves, Dead Ends, three-end T-Stations; those patterns are not
+// part of this game and are gone.) Each special's conns state its
+// arms in the orientation printed on the board; a placed tile's
+// facing / flipped turns or mirrors the drawing at render.
+const RI_PATTERNS = {
+  'straight-highway': { label: 'Straight Highway', conns: [['N', 'S', 'H']] },
+  'curved-highway': { label: 'Curved Highway', conns: [['N', 'E', 'H']] },
+  't-highway': { label: 'T-Junction Highway', conns: [['N', 'S', 'H'], ['E', 'C', 'H']] },
+  'straight-railway': { label: 'Straight Railway', conns: [['N', 'S', 'R']] },
+  'curved-railway': { label: 'Curved Railway', conns: [['N', 'E', 'R']] },
+  't-railway': { label: 'T-Junction Railway', conns: [['N', 'S', 'R'], ['E', 'C', 'R']] },
+  'straight-station': { label: 'Straight Station', conns: [['N', 'C', 'H'], ['S', 'C', 'R']], station: true },
+  'curved-station': { label: 'Curved Station', conns: [['N', 'C', 'H'], ['E', 'C', 'R']], station: true },
+  'overpass': { label: 'Overpass', conns: [['N', 'S', 'H'], ['E', 'W', 'R']], overpass: true },
+  't-station-rail-arm': { label: 'T-Station (Railway arm)', conns: [['N', 'C', 'H'], ['E', 'C', 'H'], ['W', 'C', 'H'], ['S', 'C', 'R']], station: true },
+  't-station-road-arm': { label: 'T-Station (Highway arm)', conns: [['N', 'C', 'H'], ['E', 'C', 'R'], ['S', 'C', 'R'], ['W', 'C', 'R']], station: true },
+  'crossroads-highway': { label: 'Highway Crossroads', conns: [['N', 'S', 'H'], ['E', 'W', 'H']], cross: true },
+  'crossroads-railway': { label: 'Railway Crossroads', conns: [['N', 'S', 'R'], ['E', 'W', 'R']] },
+  'station-cross-mixed': { label: 'Station Cross (mixed)', conns: [['N', 'C', 'H'], ['W', 'C', 'H'], ['E', 'C', 'R'], ['S', 'C', 'R']], station: true },
+  'station-cross': { label: 'Station Cross', conns: [['N', 'C', 'H'], ['S', 'C', 'H'], ['E', 'C', 'R'], ['W', 'C', 'R']], station: true },
+};
+const RI_ART = {};
+for (const [key, pattern] of Object.entries(RI_PATTERNS)) RI_ART[key] = riArt(pattern);
+const RI_ROUTE_FACE_KEYS = ['straight-highway', 'curved-highway', 't-highway', 'straight-railway', 'curved-railway', 't-railway'];
+const RI_STATION_FACE_KEYS = ['overpass', 'straight-station', 'curved-station', 'overpass', 'straight-station', 'curved-station'];
+const RI_SPECIALS = ['t-station-rail-arm', 't-station-road-arm', 'crossroads-highway', 'crossroads-railway', 'station-cross-mixed', 'station-cross'];
+const riFaces = (keys) => keys.map((k) => ({ label: RI_PATTERNS[k].label, image: RI_ART[k] }));
+
+const RI_SEATS = [
+  { id: 'P1', label: 'Player 1', username: 'Tyler' },
+  { id: 'P2', label: 'Player 2', username: 'Janelle' },
+  { id: 'P3', label: 'Player 3', username: 'Sam' },
+  { id: 'P4', label: 'Player 4', username: 'Alex' },
+];
+const riBoardComp = { kind: 'board', id: 'table-board', label: 'Railroad Ink table', width: 17, height: 26 };
+const RI_COLS = 'ABCDEFG';
+// The 12 exits, clockwise from the top-leftmost: [cell, edge, type].
+const RI_EXITS = [
+  ['B1', 'N', 'H'], ['D1', 'N', 'R'], ['F1', 'N', 'H'],
+  ['G2', 'E', 'R'], ['G4', 'E', 'H'], ['G6', 'E', 'R'],
+  ['F7', 'S', 'H'], ['D7', 'S', 'R'], ['B7', 'S', 'H'],
+  ['A6', 'W', 'R'], ['A4', 'W', 'H'], ['A2', 'W', 'R'],
+];
+// One exit in the board background, drawn OUTSIDE the grid's border
+// (Tyler, 17 Dec 2026 — on the physical board the exits sit outside
+// the perimeter): the exit's track runs from the border line outward
+// through the background's margin, typed by its drawing — a broad
+// amber band with a dashed centre for a Highway, a steel-blue line
+// with sleeper ticks for a Railway — and ends in an arrowhead
+// pointing outward, in the track's own dark tone. (ox, oy) is the
+// exit cell's top-left in the background's 800×800 space, where the
+// grid occupies 50..750 and the margin is the 50 units around it.
+// Every point of the drawing lies outside the border rect, so a tile
+// placed in the edge cell — which fills the cell exactly — can never
+// touch it.
+function riBgExit(ox, oy, edge, type) {
+  const cx = ox + 50;
+  const cy = oy + 50;
+  const seg = {
+    N: [cx, 50, cx, 18],
+    S: [cx, 750, cx, 782],
+    E: [750, cy, 782, cy],
+    W: [50, cy, 18, cy],
+  }[edge];
+  const [x1, y1, x2, y2] = seg;
+  const line = (stroke, width, extra = '') =>
+    `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${stroke}" stroke-width="${width}" ${extra}/>`;
+  let out = '';
+  if (type === 'H') {
+    out += line(RI_HW_EDGE, 30);
+    out += line(RI_HW, 24);
+    out += line(RI_TILE_BG, 2.5, 'stroke-dasharray="8 7"');
+  } else {
+    out += line(RI_RW_EDGE, 13);
+    out += line(RI_RW, 9);
+    for (const t of [0.35, 0.7]) {
+      const x = x1 + (x2 - x1) * t;
+      const y = y1 + (y2 - y1) * t;
+      out += x1 === x2
+        ? `<line x1="${x - 8}" y1="${y}" x2="${x + 8}" y2="${y}" stroke="${RI_RW_EDGE}" stroke-width="3"/>`
+        : `<line x1="${x}" y1="${y - 8}" x2="${x}" y2="${y + 8}" stroke="${RI_RW_EDGE}" stroke-width="3"/>`;
+    }
+  }
+  const head = {
+    N: `${cx},4 ${cx - 13},20 ${cx + 13},20`,
+    S: `${cx},796 ${cx - 13},780 ${cx + 13},780`,
+    E: `${796},${cy} ${780},${cy - 13} ${780},${cy + 13}`,
+    W: `${4},${cy} ${20},${cy - 13} ${20},${cy + 13}`,
+  }[edge];
+  out += `<polygon points="${head}" fill="${type === 'H' ? RI_HW_EDGE : RI_RW_EDGE}"/>`;
+  return out;
+}
+
+// THE BOARD BACKGROUND — one generated asset per player board, in
+// the physical board's spirit (Tyler's photo, 17 Dec 2026): an
+// 800×800 canvas whose inner 700×700 (offset 50 on every side) is
+// the 7×7 grid — the pale board, the grid lines in dark ink, the
+// border line at the grid's edge and the central 3×3 outlined in
+// red — while the 50-unit margin around the grid carries the 12
+// Exits, drawn outside the border in their track drawings
+// (alternating Highway / Railway clockwise from Highway at the
+// top-leftmost, exactly as the brief lists them), aligned with their
+// rows and columns. The frame declares it as its `background`,
+// covering the grid rect plus that half-cell margin, and the 49 bare
+// cell zones map onto the grid — the exits and the centre live HERE,
+// not in stub pieces or zone tints. The specials row and the hand
+// are live zones, not part of this art.
+function riBoardBgArt() {
+  let body = `<rect width="800" height="800" fill="${RI_TILE_BG}"/>`;
+  for (let i = 1; i < 7; i++) {
+    body += `<line x1="${50 + i * 100}" y1="50" x2="${50 + i * 100}" y2="750" stroke="#454a50" stroke-width="2.5"/>`;
+    body += `<line x1="50" y1="${50 + i * 100}" x2="750" y2="${50 + i * 100}" stroke="#454a50" stroke-width="2.5"/>`;
+  }
+  for (const [cell, edge, type] of RI_EXITS) {
+    body += riBgExit(50 + RI_COLS.indexOf(cell[0]) * 100, 50 + (Number(cell[1]) - 1) * 100, edge, type);
+  }
+  body += `<rect x="50" y="50" width="700" height="700" fill="none" stroke="#2f3338" stroke-width="8"/>`;
+  // The central outline is painted LAST in the pass (Tyler, 17 Dec
+  // 2026 — it used to break and disappear in segments): nothing
+  // drawn after it can knock a segment out, and in the DOM the art
+  // now sits directly under the bare, transparent cell zones, so
+  // nothing in the resting render covers or clips it either. (A
+  // tile placed over it in play still covers it, as it should.)
+  body += `<rect x="250" y="250" width="300" height="300" fill="none" stroke="#cf3527" stroke-width="6"/>`;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 800">${body}</svg>`;
+  return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
+}
+const RI_BOARD_BG = riBoardBgArt();
+// Player block origins (the frame's top-left), 2×2 under the strip.
+const RI_BLOCKS = { 1: { x: 0.3, y: 14.7 }, 2: { x: 0.3, y: 3.4 }, 3: { x: 8.6, y: 3.4 }, 4: { x: 8.6, y: 14.7 } };
+
+function riComponents(round) {
+  const comps = [riBoardComp];
+  comps.push({
+    kind: 'zone', id: 'dice-tray', label: 'Dice tray', tray: true, rollBy: 'gm', title: false,
+    at: { x: 0.3, y: 0.3, w: 10.5, h: 2.6 },
+  });
+  comps.push({
+    kind: 'counter', id: 'round', label: 'Round', value: round,
+    at: { x: 11.3, y: 0.3, w: 2.2, h: 2.2 },
+  });
+  for (const p of [1, 2, 3, 4]) {
+    const b = RI_BLOCKS[p];
+    comps.push({
+      kind: 'frame', id: `p${p}-frame`, label: `Player ${p} area`, seat: `P${p}`,
+      // The printed board: the generated background art covers the
+      // grid rect inside the frame PLUS the half-cell margin the
+      // exits live in (x 0.05, y 1.35, 8×8 — the grid itself starts
+      // half a unit in, at the x 0.55, y 1.85 the cell zones below
+      // are placed from, and runs at the same 1-unit pitch), and the
+      // bare cells map onto it.
+      background: { image: RI_BOARD_BG, x: 0.05, y: 1.35, w: 8, h: 8 },
+      at: { x: b.x, y: b.y, w: 8.1, h: 10.9 },
+    });
+    comps.push({
+      kind: 'zone', id: `p${p}-specials`, label: `Player ${p} — Special Routes`, title: false,
+      at: { x: b.x + 0.5, y: b.y + 0.3, w: 7.1, h: 1.0 },
+    });
+    for (let r = 0; r < 7; r++) {
+      for (let c = 0; c < 7; c++) {
+        const name = `${RI_COLS[c]}${r + 1}`;
+        comps.push({
+          kind: 'zone', id: `p${p}-${name.toLowerCase()}`, label: `Player ${p} cell ${name}`,
+          title: false, bare: true,
+          at: { x: b.x + 0.55 + c, y: b.y + 1.85 + r, w: 1, h: 1 },
+        });
+      }
+    }
+    comps.push({
+      kind: 'zone', id: `p${p}-hand`, label: `Player ${p} — hand`, title: false,
+      at: { x: b.x + 0.5, y: b.y + 9.45, w: 7.1, h: 1.0 },
+    });
+  }
+  return comps;
+}
+
+function riTile(id, key, component, facing = 0, flipped = false) {
+  return {
+    id, label: RI_PATTERNS[key].label, image: RI_ART[key], shape: 'square',
+    rotate: true, flip: true, facing, flipped,
+    location: { component },
+  };
+}
+function riSpecials(p, usedKeys) {
+  const out = {};
+  for (const key of RI_SPECIALS) {
+    if (usedKeys.includes(key)) continue;
+    out[`p${p}-sp-${key}`] = riTile(`p${p}-sp-${key}`, key, `p${p}-specials`);
+  }
+  return out;
+}
+function riPlaced(p, spec) {
+  const out = {};
+  spec.forEach(([cell, key, facing, flipped], i) => {
+    out[`p${p}-t${i}`] = riTile(`p${p}-t${i}`, key, `p${p}-${cell.toLowerCase()}`, facing || 0, !!flipped);
+  });
+  return out;
+}
+function riHand(p, keys) {
+  const out = {};
+  keys.forEach((key, i) => {
+    out[`p${p}-h${i}`] = riTile(`p${p}-h${i}`, key, `p${p}-hand`);
+  });
+  return out;
+}
+function riDice(facesIdx) {
+  const out = {};
+  const defs = [
+    ['die-1', riFaces(RI_ROUTE_FACE_KEYS)], ['die-2', riFaces(RI_ROUTE_FACE_KEYS)],
+    ['die-3', riFaces(RI_ROUTE_FACE_KEYS)], ['die-4', riFaces(RI_STATION_FACE_KEYS)],
+  ];
+  defs.forEach(([id, faces], i) => {
+    out[id] = { id, label: i === 3 ? 'Station die' : 'Route die', faces, face: facesIdx[i], location: { component: 'dice-tray' } };
+  });
+  return out;
+}
+function riStateSection(name, note, { round, pieces, scores }) {
+  section('railroad-ink', name, note, (sec) => {
+    // The scene is LIVE in the page (Tyler, 17 Dec 2026 — he wanted
+    // to test the toolbar for real): it renders through the real
+    // board builder with a gallery-local env — the same callbacks
+    // app.js supplies on a live table, answered locally — so a tile
+    // can be tapped for its real toolbar and re-oriented with it,
+    // tiles drag between the hand, the specials row and the grid, and
+    // the tray rolls. The state is the scene's own deep copy of the
+    // fixture: interactions never touch the fixture itself, and a
+    // page reload restores the story exactly as written.
+    const state = {
+      pieces: JSON.parse(JSON.stringify(pieces)),
+      selected: null,
+    };
+    const components = riComponents(round);
+    const holder = document.createElement('div');
+    sec.appendChild(holder);
+    const renderScene = () => {
+      clearEl(holder);
+      holder.appendChild(boardEl(riBoardComp, components,
+        makeView(state.pieces, [], 'Tyler', RI_SEATS), sceneEnv));
+      // The fresh viewport has never been mounted; mount again
+      // (idempotent) so it fits and wires at once, like the
+      // storybook playgrounds do.
+      mountBoards();
+    };
+    const sceneEnv = {
+      // The toolbar a piece offers, computed exactly as the live
+      // table computes it (app.js's pieceActionsFor): rotate/flip
+      // from the piece's declared capabilities, plus a reroll for a
+      // die standing in the tray. (The gallery env draws every
+      // control: the tray's rollBy: 'gm' gate is a live-table rule,
+      // disclosed in this tab's header comment.)
+      pieceActions: (piece) => {
+        const actions = [];
+        if (!piece) return actions;
+        if (piece.rotate === true) {
+          actions.push({ id: 'rotate-left', icon: '⟲', label: 'Rotate left' });
+          actions.push({ id: 'rotate-right', icon: '⟳', label: 'Rotate right' });
+        }
+        if (piece.flip === true) actions.push({ id: 'flip', icon: '⇋', label: 'Flip' });
+        if (isDieData(piece) && piece.location && piece.location.component === 'dice-tray') {
+          actions.push({ id: 'reroll', icon: '↻', label: 'Reroll this die' });
+        }
+        return actions;
+      },
+      selectedPieceId: () => state.selected,
+      togglePieceSelection: (piece) => {
+        state.selected = state.selected === piece.id ? null : piece.id;
+        renderScene();
+      },
+      runPieceAction: (piece, actionId) => {
+        const cur = state.pieces[piece.id];
+        if (!cur) return;
+        const facing = Number.isInteger(cur.facing) ? cur.facing : 0;
+        if (actionId === 'rotate-left') cur.facing = (facing + 3) % 4;
+        else if (actionId === 'rotate-right') cur.facing = (facing + 1) % 4;
+        else if (actionId === 'flip') cur.flipped = cur.flipped !== true;
+        else if (actionId === 'reroll' && isDieData(cur)) {
+          cur.face = Math.floor(Math.random() * cur.faces.length);
+        } else return;
+        renderScene();
+      },
+      // The tray's own roll button (and any zone Roll control):
+      // re-face the dice standing in the zone — locally, at random;
+      // the gallery's dice are the scene's, never a server's.
+      rollDice: (comp) => {
+        for (const p of Object.values(state.pieces)) {
+          if (isDieData(p) && p.location && p.location.component === comp.id) {
+            p.face = Math.floor(Math.random() * p.faces.length);
+          }
+        }
+        renderScene();
+      },
+      // A drop moves the piece into the zone, positionless, so it
+      // flows into the zone's grid and fills its new space exactly as
+      // a dealt tile does. Tap-to-move works the same here as on the
+      // live table: a tile's tap SELECTS it (its toolbar opens), and
+      // a tap on a zone's own surface moves the selected tile there
+      // (the wireDrop click below) — app.js's addDropTarget rule.
+      zoneDrop: (comp) => {
+        const onDrop = (drag) => {
+          if (!drag || drag.kind !== 'piece') return;
+          const p = state.pieces[drag.pieceId];
+          if (!p) return;
+          p.location = { component: comp.id };
+          renderScene();
+        };
+        onDrop.target = { component: comp.id };
+        return onDrop;
+      },
+      wireDrop: (el, onDrop) => {
+        el.addEventListener('dragover', (ev) => {
+          ev.preventDefault();
+          el.classList.add('drop-target');
+        });
+        el.addEventListener('dragleave', () => el.classList.remove('drop-target'));
+        el.addEventListener('drop', (ev) => {
+          ev.preventDefault();
+          el.classList.remove('drop-target');
+          let drag = null;
+          try { drag = JSON.parse(ev.dataTransfer.getData('text/plain')); } catch { drag = null; }
+          if (drag) onDrop(drag, ev);
+        });
+        el.addEventListener('click', () => {
+          if (!state.selected) return;
+          const cur = (state.pieces[state.selected] || {}).location;
+          if (cur && onDrop.target && cur.component === onDrop.target.component) {
+            return; // already standing in this zone
+          }
+          onDrop({ kind: 'piece', pieceId: state.selected }, null);
+        });
+      },
+    };
+    renderScene();
+    if (scores) {
+      const p = panel('Scores — the GM\u2019s card');
+      p.appendChild(scorecardEl(scores, { seats: RI_SEATS }, {
+        scorecardOpen: () => scorecardDraftOpen(),
+      }));
+      sec.appendChild(p);
+    }
+  });
+}
+
+// The scorecard's rows for this tab's scenes, declared in the same
+// shape the live setup declares them — and, in this draft, carrying
+// the scoring reference as row `hint`s: the same declared property
+// Yahtzee's card uses (a short explanation of what the row scores),
+// which scorecardEl renders as a quiet line under each row's label,
+// always in view — there is no separate bubble to open. The values
+// are the brief's Scoring section: the Networks points table;
+// longest route = 1 point per space on the longest single
+// non-branching path; Central spaces +1 per route tile in the
+// central 3×3 (rows 3–5, columns C–E); Errors −1 per unconnected
+// route end. A hint is ONE string, set as text, so the Networks
+// table is written as a single compact line of pairs that wraps
+// inside the hint's capped width rather than as drawn table rows.
+// The Total sum row declares no hint, as Yahtzee's doesn't.
+// DRAFT ONLY: the live setup's rows keep their current declarations
+// (Errors: 'Subtracted', the rest none) until Tyler approves this.
+const RI_SCORE_ROWS = [
+  { id: 'networks', label: 'Networks', hint: 'Exits joined in one network: 2 → 4, 3 → 8, 4 → 12, 5 → 16, 6 → 20, 7 → 24, 8 → 28, 9 → 32, 10 → 36, 11 → 40, 12 → 45 — 0–1 Exits scores 0' },
+  { id: 'longest-highway', label: 'Longest Highway', hint: '1 point per space on the longest single non-branching path' },
+  { id: 'longest-railway', label: 'Longest Railway', hint: '1 point per space on the longest single non-branching path' },
+  { id: 'central', label: 'Central spaces', hint: '+1 per route tile in the central 3×3 (rows 3–5, columns C–E)' },
+  { id: 'errors', label: 'Errors', hint: '−1 per unconnected route end' },
+  { id: 'total', label: 'Total', sum: true },
+];
+const riScorecard = (cells) => ({
+  kind: 'scorecard', id: 'ri-scores', label: 'Scores', rows: RI_SCORE_ROWS,
+  ...(cells ? { cells } : {}),
+});
+
+// Fresh: the game before the GM's first roll — boards empty, every
+// special unspent, the tray empty, Round 1.
+{
+  const pieces = {};
+  for (const p of [1, 2, 3, 4]) Object.assign(pieces, riSpecials(p, []));
+  riStateSection('Fresh game',
+    'The table as the setup deals it: the shared strip across the top — the dice tray (empty until the GM opens round 1 with its roll) and the Round counter at 1 — and the four boards in their 2×2 grid, Janelle and Sam above, Tyler and Alex below. Each board is a seat-titled frame: the player\u2019s six Special Route tiles in a row at the top, the 7×7 grid beneath — printed as background art inside the frame, in the physical board\u2019s spirit: the grid lines, its 12 Exits drawn outside the grid\u2019s border in the margin around it, in their track drawings (amber for Highway, steel blue for Railway, alternating clockwise from Highway at the top-leftmost) — outside the perimeter, like the physical board\u2019s, so a tile placed in an edge cell never covers one — and its nine central spaces inside a red outline, with the invisible cell zones mapped onto the art — and the empty hand space under the grid, where each round\u2019s four rolled tiles will be dealt. Nothing on the canvas carries text but the frame titles and the counter: the specials rows and hands declare no titles, and the tiles and dice speak in drawings. The scene is live, like every scene on this tab: tap a tile for its toolbar, drag tiles between the specials row and the grid — it all resets when the page reloads. Below the board sits the scorecard, empty until the GM fills it at game end; in this draft every row carries its scoring rule as a quiet hint under its label — the Networks points table on the Networks row, the longest-route rule, the central-spaces rule, the error penalty — the same declared hint Yahtzee’s card uses, so the scoring reference lives on the card itself.',
+    { round: 1, pieces, scores: riScorecard() });
+}
+
+// Mid-game: round 4 has been rolled; everyone is drafting. Tyler has
+// built out from his top exits and his west Highway exit, and has
+// spent his Station Cross at D2 (turned a quarter, so its railway
+// runs north–south under the D1 railway); Janelle is running a
+// railway down her west side.
+{
+  const pieces = {};
+  const rolled = ['straight-highway', 'curved-railway', 't-highway', 'straight-station'];
+  for (const p of [1, 2, 3, 4]) {
+    Object.assign(pieces, riHand(p, rolled));
+  }
+  Object.assign(pieces, riDice([0, 4, 2, 1]));
+  Object.assign(pieces, riSpecials(1, ['station-cross']));
+  Object.assign(pieces, riPlaced(1, [
+    ['B1', 'straight-highway', 0], ['B2', 't-highway', 0], ['C2', 'curved-highway', 2],
+    ['B3', 'straight-highway', 0], ['D1', 'straight-railway', 0], ['D2', 'station-cross', 1],
+    ['A4', 'straight-highway', 1], ['E2', 'curved-highway', 1],
+  ]));
+  // Tyler's spent special sits on his grid at D2 (in the placements
+  // above); the flipped tile at E2 shows the mirror rendering.
+  pieces['p1-t7'] = riTile('p1-t7', 'curved-highway', 'p1-e2', 1, true);
+  Object.assign(pieces, riSpecials(2, []));
+  Object.assign(pieces, riPlaced(2, [
+    ['A2', 'straight-railway', 1], ['B2', 'curved-railway', 1], ['B3', 'straight-railway', 0],
+    ['B7', 'straight-highway', 0], ['B6', 'straight-highway', 0], ['B5', 'curved-highway', 2],
+  ]));
+  Object.assign(pieces, riSpecials(3, []));
+  Object.assign(pieces, riPlaced(3, [
+    ['F1', 'straight-highway', 0], ['F2', 'straight-highway', 0], ['D7', 'straight-railway', 0],
+    ['D6', 'curved-railway', 3],
+  ]));
+  Object.assign(pieces, riSpecials(4, []));
+  Object.assign(pieces, riPlaced(4, [
+    ['G4', 'straight-highway', 1], ['F4', 'curved-highway', 3], ['B1', 'straight-highway', 0],
+  ]));
+  riStateSection('Mid-game — round 4, drafting',
+    'Round 4: the GM has rolled the tray — Straight Highway, Curved Railway, T-Junction Highway, Straight Station, drawn on the dice faces exactly as the tiles are drawn — and the same four tiles sit in every player\u2019s hand, ready to drag onto their own grid. The placements from rounds 1–3 sit solid: Tyler has run a highway down from his B1 exit with a branch east at B2, a railway down from D1 through the Station Cross special he spent at D2, and a highway in from his west A4 exit; one of his tiles (E2) is flipped, its drawing mirrored — the state the piece toolbar\u2019s ⇋ leaves behind, and the pattern the GM will rule on. Janelle is building a railway down her west side and a highway up from B7. Hands, specials and grids are all on the one canvas: a round is drafted in private and submitted whole, and nothing from a closed round can be touched again. Try it here: tap any tile and its toolbar (⟲ ⟳ ⇋) really turns and flips it, and tiles drag between the hand, the specials row and the grid — the scene is the gallery\u2019s own and resets on reload. The scorecard below is still empty — the GM fills it only at game end — with each row’s scoring rule showing as its hint, ready to read while drafting.',
+    { round: 4, pieces, scores: riScorecard() });
+}
+
+// End game: round 7 closed, the GM has scored every board and filled
+// the card; Tyler takes it on the longest highway.
+{
+  const pieces = {};
+  Object.assign(pieces, riDice([3, 1, 5, 4]));
+  Object.assign(pieces, riSpecials(1, ['station-cross', 't-station-rail-arm', 'crossroads-railway']));
+  Object.assign(pieces, riPlaced(1, [
+    ['B1', 'straight-highway', 0], ['B2', 't-highway', 0], ['C2', 'curved-highway', 2],
+    ['B3', 'straight-highway', 0], ['D1', 'straight-railway', 0], ['D2', 'station-cross', 1],
+    ['A4', 'straight-highway', 1], ['E2', 'curved-highway', 1, true], ['B4', 'straight-highway', 0],
+    ['B5', 't-highway', 3], ['A5', 't-station-rail-arm', 0], ['C4', 'crossroads-railway', 0],
+    ['D3', 'curved-railway', 2], ['E4', 'straight-railway', 1], ['C5', 'curved-station', 0],
+    ['F7', 'straight-highway', 0],
+  ]));
+  Object.assign(pieces, riSpecials(2, ['t-station-road-arm']));
+  Object.assign(pieces, riPlaced(2, [
+    ['A2', 'straight-railway', 1], ['B2', 'curved-railway', 1], ['B3', 'straight-railway', 0],
+    ['B7', 'straight-highway', 0], ['B6', 'straight-highway', 0], ['B5', 'curved-highway', 2],
+    ['A4', 'straight-railway', 1], ['A5', 't-station-road-arm', 1], ['C3', 'straight-station', 0],
+    ['D1', 'straight-railway', 0], ['F1', 'curved-highway', 2], ['E2', 'straight-highway', 1],
+  ]));
+  Object.assign(pieces, riSpecials(3, []));
+  Object.assign(pieces, riPlaced(3, [
+    ['F1', 'straight-highway', 0], ['F2', 'straight-highway', 0], ['D7', 'straight-railway', 0],
+    ['D6', 'curved-railway', 3], ['E2', 'curved-station', 1], ['G4', 'straight-highway', 1],
+    ['C4', 'overpass', 0], ['B7', 'straight-highway', 0],
+  ]));
+  Object.assign(pieces, riSpecials(4, ['crossroads-railway']));
+  Object.assign(pieces, riPlaced(4, [
+    ['G4', 'straight-highway', 1], ['F4', 'curved-highway', 3], ['B1', 'straight-highway', 0],
+    ['A2', 'straight-railway', 1], ['G6', 'curved-railway', 2], ['D7', 'crossroads-railway', 0],
+    ['E5', 'straight-station', 2],
+  ]));
+  const scores = riScorecard({
+    networks: { P1: '24', P2: '20', P3: '12', P4: '16' },
+    'longest-highway': { P1: '7', P2: '5', P3: '4', P4: '3' },
+    'longest-railway': { P1: '5', P2: '6', P3: '3', P4: '4' },
+    central: { P1: '6', P2: '4', P3: '3', P4: '2' },
+    errors: { P1: '-2', P2: '-3', P3: '-4', P4: '-3' },
+  });
+  riStateSection('End game — scored',
+    'After round 7 the boards are full and the hands are empty: every tile on a grid is a closed round\u2019s placement and can never move again. Tyler has spent all three of his allowed Special Routes (his specials row holds the three he never used); the tray shows the final roll where it landed. The GM scores each board from the final state — never from a player\u2019s claimed score — and fills the card below: Networks, Longest Highway, Longest Railway, Central spaces, less Errors, the Total summed at display time — and every row of the card carries its scoring rule as a hint under its label, the Networks points table included, so the filled card explains its own numbers. Tyler takes it 40 to Janelle\u2019s 32 on the strength of the network he built from B1; the winner marker on the live table would read \u201c\ud83c\udfc6 Tyler wins\u201d. (The scene is live like the others — tap a tile for its toolbar, drag things around; reload restores the scored boards.)',
+    { round: 7, pieces, scores });
+}
+
+// ---------------------------------------------------------------------------
 // Component stories — the Components tab as a storybook (Tyler,
 // 16 Dec 2026: "its why storybook seemed good"). One section per
 // component KIND the engine has (board, grid, zone, supply, counter,
@@ -1528,7 +2357,8 @@ section('ninety-nine', 'Private hand — an opponent\'s view', 'The SAME hand, r
 // section shows NAMED STORIES: one per state combination the kind can
 // be in, enumerated from its actual declaration vocabulary (the
 // attributes validateSetup and the renderer know — displayName,
-// color, seat, title, fan, stack, sort, private, roll, holds, at) — and a
+// color, seat, title, fan, stack, sort, private, roll, holds, at,
+// pad, border) — and a
 // PLAYGROUND: dropdowns for that kind's attributes over a featured
 // instance, re-rendering it live through the same builders as
 // everything else on this page. Nothing here is a mock: every story
@@ -1650,12 +2480,29 @@ storySection('Stories — Supply', 'A supply is where new pieces come from: a na
 });
 
 // --- Zone -------------------------------------------------------------------
-storySection('Stories — Zone', 'A zone is a drop area. Its declarations: a title (header by default; title: false hides it; a string puts that text ON the zone), a declared colour (shade + outline), a sort order for its contents, a fan for cards on a board (vertical cascades them downward, horizontal sideways), a stack for cards on a board (vertical lays them one below another at full size, never overlapping), a private holder whose contents are redacted for everyone else, and — for dice — whether it offers a roll (roll: false never does).', (sec) => {
+storySection('Stories — Zone', 'A zone is a drop area. Its declarations: a title (header by default; title: false hides it; a string puts that text ON the zone), a declared colour (shade + outline), a sort order for its contents, a fan for cards on a board (vertical cascades them downward, horizontal sideways), a stack for cards on a board (vertical lays them one below another at full size, never overlapping), a private holder whose contents are redacted for everyone else, and — for dice — whether it offers a roll (roll: false never does). It may also declare `pad` — internal padding in board units, the inset between its edge and the items laid out inside it — and `border` — "front" draws its frame line over its contents instead of under them. And it has a rendering mode: undeclared, a zone is GUIDANCE — it shows where items go, and they paint over it and may spill past its edge whole; contains: true makes it CONTAIN its items instead, cut at its edge. bare: true strips the chrome entirely — no border or background of its own, no slot padding, drops landing position-less — the declaration the Railroad Ink cells use.', (sec) => {
   const gemIn = (id, zoneId, i) => ({
     id, kind: 'gem', label: 'Sapphire', color: '#2569c4',
     image: '/assets/splendor/gems/sapphire.svg', fromSupply: 'pg-supply',
     location: { component: zoneId },
   });
+  // A paired story: the same contents rendered twice, side by side,
+  // under captions — for before/after declarations (pad, border).
+  const pair = (w, captionA, buildA, captionB, buildB) => {
+    const rowEl = document.createElement('div');
+    rowEl.className = 'story-pair';
+    for (const [caption, build] of [[captionA, buildA], [captionB, buildB]]) {
+      const cell = document.createElement('div');
+      cell.className = 'pair-cell';
+      const cap = document.createElement('p');
+      cap.className = 'pair-caption';
+      cap.textContent = caption;
+      cell.appendChild(cap);
+      build(cell);
+      rowEl.appendChild(cell);
+    }
+    w.appendChild(rowEl);
+  };
   story(sec, 'Header title — empty', (w) => {
     w.appendChild(zoneComponentEl({ kind: 'zone', id: 'pg-z-empty', label: 'Open field' }, makeView({}, [], 'Tyler')));
   });
@@ -1701,11 +2548,67 @@ storySection('Stories — Zone', 'A zone is a drop area. Its declarations: a tit
   story(sec, 'Private — an opponent\'s view (backs and the count only)', (w) => {
     w.appendChild(zoneComponentEl(nnHandComp, makeView(nnOpponentSummary.pieces, [], 'Janelle', nnOpponentSummary.seats)));
   });
+  story(sec, 'Internal padding — pad insets the laid-out cards (default vs pad: 0.5)', (w) => {
+    const mk = (zoneId, extra) => {
+      const b = { kind: 'board', id: `pg-board-${zoneId}`, label: 'Pad board', width: 8, height: 3.1 };
+      const zone = {
+        kind: 'zone', id: zoneId, label: 'Shop row', holds: 'card', title: false,
+        at: { x: 0.2, y: 0.2, w: 7.6, h: 2.9 }, ...extra,
+      };
+      const pieces = {};
+      ['sapphire', 'emerald', 'ruby'].forEach((gem, i) => {
+        pieces[`pp-${zoneId}-${i}`] = spCard(`pp-${zoneId}-${i}`, 2, gem, i, [['sapphire', 2]], zoneId, false);
+      });
+      return boardEl(b, [b, zone], makeView(pieces, [], 'Tyler'));
+    };
+    pair(w,
+      'default — the built-in inset', (cell) => cell.appendChild(mk('pg-z-pad-default', {})),
+      'pad: 0.5 — the cards sit half a board unit inside the zone', (cell) => cell.appendChild(mk('pg-z-pad-big', { pad: 0.5 })));
+  });
+  story(sec, 'Border placement — contents over the frame line by default, under it with border: "front"', (w) => {
+    const mk = (zoneId, extra) => {
+      const pieces = {
+        a: gemIn(`bg-a-${zoneId}`, zoneId, 0),
+        b: {
+          ...gemIn(`bg-b-${zoneId}`, zoneId, 1),
+          location: { component: zoneId, x: 0.92, y: 0.04 },
+        },
+      };
+      return zoneComponentEl(
+        { kind: 'zone', id: zoneId, label: 'Treasure', ...extra },
+        makeView(pieces, [], 'Tyler'));
+    };
+    pair(w,
+      'default — the border sits behind the contents (the edge gem covers the line)', (cell) => cell.appendChild(mk('pg-z-border-default', {})),
+      'border: "front" — the frame line draws over the contents', (cell) => cell.appendChild(mk('pg-z-border-front', { border: 'front' })));
+  });
+  story(sec, 'Guidance vs contains — an overhanging card paints whole past the edge, or is cut at it', (w) => {
+    const mk = (zoneId, extra) => {
+      const b = { kind: 'board', id: `pg-board-${zoneId}`, label: 'Mode board', width: 3.2, height: 8.4 };
+      const zone = {
+        kind: 'zone', id: zoneId, label: 'Bought cards', holds: 'card', fan: 'vertical', title: false,
+        at: { x: 0.4, y: 0.4, w: 2.4, h: 6 }, ...extra,
+      };
+      const pieces = {};
+      const gems = ['sapphire', 'emerald', 'ruby', 'onyx', 'diamond'];
+      for (let i = 0; i < 9; i++) {
+        pieces[`pm-${zoneId}-${i}`] = spCard(`pm-${zoneId}-${i}`, 2, gems[i % gems.length], i % 3, [['sapphire', 2]], zoneId, false);
+      }
+      return boardEl(b, [b, zone], makeView(pieces, [], 'Tyler'));
+    };
+    pair(w,
+      'guidance (default) — the lowest cards paint whole past the frame\'s bottom edge', (cell) => cell.appendChild(mk('pg-z-mode-guidance', {})),
+      'contains: true — the zone contains its items; they are cut at its edge', (cell) => cell.appendChild(mk('pg-z-mode-contains', { contains: true })));
+  });
   playground(sec, [
     { key: 'fan', label: 'fan', options: [['', '— none'], ['vertical', 'vertical'], ['horizontal', 'horizontal']] },
     { key: 'stack', label: 'stack', options: [['', '— none'], ['vertical', 'vertical — no overlap']] },
     { key: 'title', label: 'title', options: [['header', 'header (default)'], ['false', 'false — hidden'], ['Reserved', '"Reserved" — on the zone']] },
     { key: 'color', label: 'color', options: [['', '— undeclared'], ['#cf2e35', 'ruby red'], ['#1a9e54', 'emerald green']] },
+    { key: 'pad', label: 'pad', options: [['', '— default inset'], ['0.25', '0.25 board units'], ['0.5', '0.5 board units']] },
+    { key: 'border', label: 'border', options: [['', '— default (behind)'], ['front', 'front — over the contents'], ['behind', 'behind — under the contents']] },
+    { key: 'contains', label: 'contains', options: [['', '— guidance (default)'], ['true', 'true — items cut at the edge']] },
+    { key: 'bare', label: 'bare', options: [['', '— chrome shown'], ['true', 'true — invisible at rest']] },
     { key: 'contents', label: 'contents', options: [['0', 'empty'], ['2', '2 cards'], ['5', '5 cards']] },
   ], (state) => {
     const b = { kind: 'board', id: 'pg-board-zone', label: 'Zone board', width: 2.8, height: 6.6 };
@@ -1716,6 +2619,10 @@ storySection('Stories — Zone', 'A zone is a drop area. Its declarations: a tit
       ...(state.stack ? { stack: state.stack } : {}),
       ...(state.title === 'false' ? { title: false } : state.title !== 'header' ? { title: state.title } : {}),
       ...(state.color ? { color: state.color } : {}),
+      ...(state.pad ? { pad: Number(state.pad) } : {}),
+      ...(state.border ? { border: state.border } : {}),
+      ...(state.contains ? { contains: true } : {}),
+      ...(state.bare ? { bare: true } : {}),
     };
     const pieces = {};
     const gems = ['sapphire', 'emerald', 'ruby', 'onyx', 'diamond'];
@@ -1890,7 +2797,7 @@ storySection('Stories — Readout', 'A readout is a display tile bound to a mark
 });
 
 // --- Scorecard --------------------------------------------------------------
-storySection('Stories — Scorecard', 'A scorecard is a grid of fillable text cells: the declared rows down the left, one column per seat across the top (claimed seats show their username, unclaimed their label). A row may declare a hint under its label, and a sum row is computed at display time — the state stores no totals. Edits here are local to the fixture, like the Scorecard section above; on a live table a committed cell is a recorded movement.', (sec) => {
+storySection('Stories — Scorecard', 'A scorecard is a grid of fillable text cells: the declared rows down the left, one column per seat across the top (claimed seats show their username, unclaimed their label). A row may declare a hint under its label, and a sum row is computed at display time — the state stores no totals. Edits here are local to the fixture, like the Scorecard section above; on a live table a committed cell is a recorded movement. DRAFT (under review): the card\u2019s header is a fold toggle — the last two stories show the Railroad Ink card folded and expanded; the other stories here start folded on narrow screens and expanded on wide ones, the proposed default.', (sec) => {
   const rows = [
     { id: 'ones', label: 'Ones' },
     { id: 'twos', label: 'Twos' },
@@ -1900,12 +2807,34 @@ storySection('Stories — Scorecard', 'A scorecard is a grid of fillable text ce
   story(sec, 'Blank card — no cells filled', (w) => {
     w.appendChild(scorecardEl(
       { kind: 'scorecard', id: 'pg-sc-blank', label: 'Scores', rows, cells: {} },
-      { seats: PG_SEATS }));
+      { seats: PG_SEATS }, { scorecardOpen: () => scorecardDraftOpen() }));
   });
   story(sec, 'Filled card — hint showing, the Total summed at display time', (w) => {
     w.appendChild(scorecardEl(
       { kind: 'scorecard', id: 'pg-sc-filled', label: 'Scores', rows, cells: { ones: { P1: '3' }, chance: { P1: '17', P2: '—' } } },
-      { seats: PG_SEATS }));
+      { seats: PG_SEATS }, { scorecardOpen: () => scorecardDraftOpen() }));
+  });
+  // The fold draft in both states, on the Railroad Ink card's shape:
+  // six rows with their hints, four player columns, end-game values.
+  const riFoldCard = (id) => ({
+    kind: 'scorecard', id, label: 'Scores', rows: RI_SCORE_ROWS,
+    cells: {
+      networks: { P1: '24', P2: '20' },
+      'longest-highway': { P1: '10' },
+      'longest-railway': { P1: '7' },
+      central: { P1: '7' },
+      errors: { P1: '-14' },
+    },
+  });
+  story(sec, 'Railroad Ink card, folded — the whole card under its Scores header (tap the header to open it)', (w) => {
+    w.appendChild(scorecardEl(riFoldCard('pg-sc-ri-folded'), { seats: RI_SEATS }, {
+      scorecardOpen: () => false,
+    }));
+  });
+  story(sec, 'Railroad Ink card, expanded — the same card, opened', (w) => {
+    w.appendChild(scorecardEl(riFoldCard('pg-sc-ri-open'), { seats: RI_SEATS }, {
+      scorecardOpen: () => true,
+    }));
   });
   playground(sec, [
     { key: 'claimed', label: 'seats claimed', options: [['both', 'Tyler + Sam'], ['none', 'none']] },
@@ -1920,6 +2849,7 @@ storySection('Stories — Scorecard', 'A scorecard is a grid of fillable text ce
       cells: state.cells === 'filled' ? { ones: { P1: '3' }, chance: { P1: '17', P2: '—' } } : {},
     };
     const el = scorecardEl(card, { seats }, {
+      scorecardOpen: () => scorecardDraftOpen(),
       scorecardCellSet: (c, row, seat, text) => {
         if (text === '') { if (card.cells[row]) delete card.cells[row][seat]; }
         else { (card.cells[row] = card.cells[row] || {})[seat] = text; }
@@ -1943,12 +2873,22 @@ storySection('Stories — Scorecard', 'A scorecard is a grid of fillable text ce
 });
 
 // --- Frame ------------------------------------------------------------------
-storySection('Stories — Frame', 'A frame is a bordered outline around a region of a board — pure display furniture, pointer-transparent, rendered behind the slots it surrounds. Its one optional text: a frame declaring a seat carries that seat\'s identity as a single title on its top border — the claiming player\'s name, falling back to the seat label. No seat declared, no title: the outline alone, exactly as frames have always rendered.', (sec) => {
+storySection('Stories — Frame', 'A frame is a bordered outline around a region of a board — pure display furniture, pointer-transparent, rendered behind the slots it surrounds. Its one optional text: a frame declaring a seat carries that seat\'s identity as a single title on its top border — the claiming player\'s name, falling back to the seat label. No seat declared, no title: the outline alone, exactly as frames have always rendered. A frame may also declare BACKGROUND ART (`background: { image, x, y, w, h }`): a printed board image drawn inside the frame at the declared frame-relative rect, with zones mapped onto it — Railroad Ink\'s boards are exactly this (their full treatment is on the Railroad Ink tab), and the setup editor now edits it: upload, replace or remove the image, and set the rect it covers — the way a frame per player area is dressed as a special player board.', (sec) => {
   const frameStage = (frame, seats) => {
     const b = { kind: 'board', id: `pg-board-${frame.id}`, label: 'Frame board', width: 6.4, height: 4.4 };
     const inner = { kind: 'zone', id: `${frame.id}-inner`, label: 'Inside', title: false, at: { x: 1.2, y: 1.2, w: 4, h: 2 } };
     return boardEl(b, [b, frame, inner], makeView({}, [], 'Tyler', seats));
   };
+  // A small printed board for the demos below: a pale field, a grid
+  // and a ring — drawn as an SVG data URI like Railroad Ink's asset.
+  const FRAME_ART = (() => {
+    let body = '<rect x="0" y="0" width="400" height="300" fill="#e8e2cc"/>';
+    for (let i = 1; i < 4; i++) body += `<line x1="${i * 100}" y1="0" x2="${i * 100}" y2="300" stroke="#8a8268" stroke-width="3"/>`;
+    for (let i = 1; i < 3; i++) body += `<line x1="0" y1="${i * 100}" x2="400" y2="${i * 100}" stroke="#8a8268" stroke-width="3"/>`;
+    body += '<circle cx="200" cy="150" r="52" fill="none" stroke="#20507a" stroke-width="8"/>';
+    body += '<rect x="6" y="6" width="388" height="288" fill="none" stroke="#2f3338" stroke-width="6"/>';
+    return `data:image/svg+xml;utf8,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300">${body}</svg>`)}`;
+  })();
   story(sec, 'No seat declared — the border alone, no text', (w) => {
     w.appendChild(frameStage({ kind: 'frame', id: 'pg-f1', label: 'Area', at: { x: 0.2, y: 0.2, w: 6, h: 4 } }, PG_SEATS));
   });
@@ -1965,10 +2905,18 @@ storySection('Stories — Frame', 'A frame is a bordered outline around a region
   story(sec, 'Seat + colour — a named, coloured area', (w) => {
     w.appendChild(frameStage({ kind: 'frame', id: 'pg-f5', label: 'Area', seat: 'P1', color: '#cf2e35', at: { x: 0.2, y: 0.2, w: 6, h: 4 } }, PG_SEATS));
   });
+  story(sec, 'Background art — a printed board inside the frame, the zone mapped onto it', (w) => {
+    w.appendChild(frameStage({
+      kind: 'frame', id: 'pg-f6', label: 'Player board', seat: 'P1',
+      at: { x: 0.2, y: 0.2, w: 6, h: 4 },
+      background: { image: FRAME_ART, x: 0.4, y: 0.4, w: 5.2, h: 3.2 },
+    }, PG_SEATS));
+  });
   playground(sec, [
     { key: 'seat', label: 'seat', options: [['', '— none'], ['P1', 'P1'], ['P2', 'P2']] },
     { key: 'claimed', label: 'holder', options: [['yes', 'claimed'], ['no', 'unclaimed']] },
     { key: 'color', label: 'color', options: [['', '— undeclared (neutral)'], ['#2569c4', 'sapphire blue'], ['#cf2e35', 'ruby red']] },
+    { key: 'background', label: 'background art', options: [['', '— none'], ['art', 'printed board (inset rect)'], ['full', 'printed board (fills the frame)']] },
   ], (state) => {
     const seats = [
       { id: 'P1', label: 'Player 1', username: state.claimed === 'yes' ? 'Tyler' : null },
@@ -1979,6 +2927,8 @@ storySection('Stories — Frame', 'A frame is a bordered outline around a region
       kind: 'frame', id: 'pg-frame-live', label: 'Area', at: { x: 0.2, y: 0.2, w: 6, h: 4 },
       ...(state.seat ? { seat: state.seat } : {}),
       ...(state.color ? { color: state.color } : {}),
+      ...(state.background === 'art' ? { background: { image: FRAME_ART, x: 0.4, y: 0.4, w: 5.2, h: 3.2 } } : {}),
+      ...(state.background === 'full' ? { background: { image: FRAME_ART, x: 0, y: 0, w: 6, h: 4 } } : {}),
     };
     const inner = { kind: 'zone', id: 'pg-frame-live-inner', label: 'Inside', title: false, at: { x: 1.2, y: 1.2, w: 4, h: 2 } };
     return boardEl(b, [b, frame, inner], makeView({}, [], 'Tyler', seats));
@@ -2040,3 +2990,4 @@ storySection('Stories — Dice', 'A die is a piece whose prototype declares a LI
 // render does. Hidden tabs' boards defer their fit until shown
 // (showTab re-mounts).
 mountBoards();
+mountSplitPanes();

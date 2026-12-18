@@ -210,6 +210,11 @@ button.menu-item:hover { background: var(--panel-2); }
    another player's roll alike. */
 .piece.die { border-radius: 22%; background: #fff; }
 .piece.die .die-face { line-height: 1; pointer-events: none; }
+/* A die whose face declares ART (a custom die) shows that art filling
+   the die face, edge to edge like the same drawing on a tile — not
+   shrunk inside the token the way a plain image piece is. Label-faced
+   dice are untouched. */
+.piece.die img.piece-img { width: 100%; height: 100%; object-fit: cover; }
 .piece.die-rolling { animation: die-tumble .5s ease; }
 @keyframes die-tumble {
   0% { transform: rotate(0deg) translateY(0); }
@@ -253,6 +258,16 @@ td.pb-cell { animation: pb-cell-flash .6s ease; }
 .scorecard-cell:focus { outline: 2px solid #1565c0; outline-offset: -2px; background: #eef4fb; }
 .scorecard-sum-row th, .scorecard-sum-row td { background: #f7f3e8; font-weight: 700; }
 .scorecard-sum { text-align: center; }
+/* The card's header is its fold toggle (the accordion pattern of
+   web/accordion.js — same classes, same chevron): a quiet full-width
+   bar carrying the card's label; the body folds away under it,
+   leaving just the bar. Styled like the component title it replaces. */
+.scorecard-wrap > .scorecard-head {
+  font-weight: 600; font-size: .95rem; color: #444; margin: .5rem 0 .25rem;
+}
+.scorecard-wrap > .scorecard-head .accordion-chevron { color: #8a8578; }
+.scorecard[hidden] { display: none; }
+.board-slot .scorecard-head { margin: 0 0 2px; font-size: .86rem; }
 
 /* The Roll control on a zone holding dice (render.js): overlaid on the
    zone wrap's top-right corner, so it sits the same on a board slot
@@ -273,6 +288,58 @@ td.pb-cell { animation: pb-cell-flash .6s ease; }
   cursor: pointer;
 }
 .roll-dice-btn:hover { background: #ffecb3; }
+
+/* Piece orientation + the piece toolbar (17 Dec 2026). A piece whose
+   prototype declared rotate/flip carries its orientation in state;
+   the filled art moves into this wrapper, which the facing turns and
+   the flip mirrors (render.js applyOrientation) — kept off the piece
+   element itself so move/playback transforms never fight it. */
+.piece-orient {
+  width: 100%; height: 100%;
+  display: flex; align-items: center; justify-content: center;
+}
+.piece.selected { outline: 3px solid #4e342e; outline-offset: 1px; z-index: 40; }
+.cell .piece.selected, .zone-grid .piece.selected, .card-fan .piece.selected {
+  position: relative;
+}
+.piece-toolbar {
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 6px);
+  transform: translateX(-50%);
+  display: flex; gap: 4px;
+  background: var(--panel, #fffdf8);
+  border: 1.5px solid #4e342e;
+  border-radius: 999px;
+  padding: 3px;
+  z-index: 60;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, .25);
+}
+.piece-toolbar-btn {
+  width: 30px; height: 30px;
+  border-radius: 50%;
+  border: 1px solid #bcaaa4;
+  background: #fff8e1; color: #4e342e;
+  font-size: 15px; line-height: 1;
+  display: flex; align-items: center; justify-content: center;
+  cursor: pointer; padding: 0;
+}
+.piece-toolbar-btn:hover { background: #ffecb3; }
+
+/* The dice tray (17 Dec 2026): a zone declaring tray: true reads as a
+   tray — solid rim, warm felt — and carries its roll button in its
+   own bottom-right corner (render.js addTrayButton). */
+.zone.tray { border: 2px solid #8d6e63; background: #fff8e1; }
+.tray-roll-btn {
+  position: absolute; right: 6px; bottom: 6px; z-index: 25;
+  width: 34px; height: 34px; border-radius: 50%;
+  border: 1.5px solid #4e342e; background: #fff; color: #4e342e;
+  font-size: 17px; line-height: 1; cursor: pointer;
+  display: flex; align-items: center; justify-content: center;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, .2);
+  padding: 0;
+}
+.tray-roll-btn:hover { background: #ffecb3; }
 
 main { display: flex; gap: 1.5rem; align-items: flex-start; flex-wrap: wrap; }
 .board-column { flex: 1 1 340px; }
@@ -326,6 +393,14 @@ main { display: flex; gap: 1.5rem; align-items: flex-start; flex-wrap: wrap; }
   border: 2px dashed #aaa;
   border-radius: 10px;
 }
+/* A BARE zone (a zone declaring `bare: true` — one cell of a grid, say):
+   no border, no background, no rounded corners of its own, so a field
+   of bare cells reads as one continuous board surface. This rule sits
+   BEFORE the pool-tint rules on purpose: the tint is the board's
+   dressing, not the zone's chrome, and at equal specificity the later
+   pool-tinted background must still win on a tinted bare zone. The
+   drop-target highlight below likewise still lands while dragging. */
+.zone.zone-bare { background: transparent; border: none; border-radius: 0; }
 /* Pool colour (render.js poolColorOf): a supply or zone that declares
    a colour shades itself with a light tint of it and outlines itself
    in the full colour — the pool reads as its colour even while empty.
@@ -337,6 +412,46 @@ main { display: flex; gap: 1.5rem; align-items: flex-start; flex-wrap: wrap; }
   background: var(--pool-tint);
 }
 .zone.drop-target { border-color: #2e7d32; background: #e8f5e9; }
+/* A bare zone has no border to recolour, so its drop highlight is the
+   same green wash plus a sharp inset outline — square, like the cell. */
+.zone.zone-bare.drop-target { background: #e8f5e9; box-shadow: inset 0 0 0 2px #2e7d32; }
+/* A zone's rendering mode (Tyler, 18 Dec 2026): by default a zone is
+   GUIDANCE — a marked space showing where items go. Its items paint
+   over it and may spill past its edge whole; no zone rule clips them
+   (a marked space on a real table doesn't slice a card put down
+   across its line). A zone declaring `contains: true` opts into the
+   other mode — it CONTAINS its items: render.js stamps this class
+   and the items are cut at the zone's edge, inside its border. The
+   clip is the declaration's alone, on any render path — tight
+   frame, fans, stack, flow grid, bare. In a contains zone the
+   border line necessarily shows over the cut edge; the front/behind
+   placement below governs how the line paints where contents reach
+   it in guidance mode, and the overlay ring in front mode. */
+.zone.zone-contains { overflow: hidden; }
+/* A zone declaring `border: 'front'` draws its border OVER its
+   contents: an element's own border always paints below its children,
+   so render.js appends this border-only ring as the zone's last child
+   and it — not the element's border, which stays underneath at the
+   same geometry — is the line the eye sees, with pieces spilling
+   across the edge passing under it. Undeclared (or 'behind') there
+   is no ring and the element's border sits below the contents, as
+   always. The variants mirror the element-border rules above: a pool
+   tint colours the ring, the tray's solid border carries over, the
+   drop highlight recolours it (after the tint, like the element
+   rules), and a bare zone's ring is no border at all — only its drop
+   highlight, as a wash + inset outline on the ring. */
+.zone-border-overlay {
+  position: absolute;
+  inset: 0;
+  border: 2px dashed #aaa;
+  border-radius: 10px;
+  pointer-events: none;
+}
+.zone.tray .zone-border-overlay { border-style: solid; border-color: #8d6e63; }
+.zone.pool-tinted .zone-border-overlay { border-color: var(--pool-color); }
+.zone.drop-target .zone-border-overlay { border-color: #2e7d32; }
+.zone-bare .zone-border-overlay { border: none; border-radius: 0; }
+.zone.zone-bare.drop-target .zone-border-overlay { background: #e8f5e9; box-shadow: inset 0 0 0 2px #2e7d32; }
 /* In-zone title (a zone declaring `title: '<text>'`): the text sits ON
    the zone, inside its border at the top — no header row. The layout
    branches reserve the strip's height for it; the flow grid starts
@@ -380,6 +495,10 @@ main { display: flex; gap: 1.5rem; align-items: flex-start; flex-wrap: wrap; }
   pointer-events: none;
 }
 .zone .zone-grid .piece { position: static; pointer-events: auto; }
+/* Inside a bare zone the flow grid hugs the edges too: no padding, no
+   gaps, so square tiles inside bare cells butt exactly against their
+   neighbours and their routes meet at the shared edge. */
+.zone-bare .zone-grid { padding: 0; gap: 0; }
 .zone .zone-grid .piece.ghost { pointer-events: none; }
 /* A playing card in the flow grid must stay POSITIONED, though: its
    rank/suit corners are absolutely positioned against the card itself
@@ -483,6 +602,17 @@ main { display: flex; gap: 1.5rem; align-items: flex-start; flex-wrap: wrap; }
   object-fit: contain;
   pointer-events: none;
 }
+
+/* Square pieces (a prototype declaring `shape: "square"` — a TILE):
+   sharp corners, no token border or backing of their own, the art
+   filling the piece edge to edge. In a zone's flow grid the tile is
+   sized BY the space it sits in — as tall as the grid is, square by
+   its aspect ratio — so a tile in a cell fills the cell, and tiles in
+   a hand row stand at the row's height, never at the fixed token size
+   that let them spill over their neighbours. */
+.piece.square { border-radius: 0; border: none; background: transparent; }
+.piece.square img.piece-img { width: 100%; height: 100%; object-fit: cover; }
+.zone .zone-grid .piece.square { height: 100%; width: auto; aspect-ratio: 1; }
 
 /* A stack supply's template: the deck's back, drawn card-shaped. */
 .piece.deck {
@@ -645,6 +775,89 @@ main { display: flex; gap: 1.5rem; align-items: flex-start; flex-wrap: wrap; }
 }
 .board-controls button { padding: .15rem .55rem; font-size: .95rem; line-height: 1.25; }
 .board-zoom-level { font-size: .85rem; color: #444; min-width: 2.6rem; text-align: center; }
+
+/* Canvas split views (18 Dec 2026) — a board rendered as PANES, each
+   pane a camera onto the same scene (web/splitview.js). FLUSH, by
+   Tyler's word: the panes stretch to the extremes of their window —
+   no borders, gaps, padding or card framing around or between them.
+   A pane's only chrome is its header (the view's name, the switcher,
+   Mine, the zoom-controls toggle); the zoom controls stay the small
+   overlay cluster inside the viewport, and the panes container's
+   .controls-hidden state hides them. Stacked when the panes'
+   container is taller than wide, side by side when wider than
+   tall — the .split-side class is the pane set's own call, from
+   its measured SHAPE (or the player's Layout override on the
+   live table, whose control bar rides in .split-wrap over the
+   panes). Each pane's BOX takes
+   its current view's aspect (relayout in web/splitview.js sizes
+   them inline, shares weighting the stacking axis, then the
+   layout's enlarge pass stretches each pane until a bound stops
+   it), so a pane shows exactly its view's rect; whatever space
+   is still left over after the enlarge pass sits at the end of
+   the stacking axis as container background — hence flex-start
+   on both axes here (the arrangement is NOT centred; Tyler,
+   18 Dec 2026). The leftover shows the container's background,
+   which the pane set paints in the canvas colour, so the whole
+   window reads as one table surface. The flex proportions below
+   only carry the first paint, before the pane set has measured
+   its container and sized the panes itself. */
+.split-panes { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; min-width: 0; justify-content: flex-start; align-items: flex-start; }
+.split-panes.split-side { flex-direction: row; }
+/* The live table's arrangement wrap: the Layout control bar over
+   the panes. The bar is a slim strip in the pane headers' colours;
+   its three choices are pills, the one in force filled like the
+   Mine button's active state. */
+.split-wrap { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; min-width: 0; }
+.split-arrange { flex: 0 0 auto; display: flex; align-items: center; gap: .35rem; padding: .3rem .5rem; background: #efe9d8; color: #33302a; font-size: .85rem; }
+.split-arrange-label { font-weight: 600; margin-right: .15rem; }
+.split-arrange-btn { padding: .18rem .6rem; border-radius: 999px; font-size: .85rem; }
+.split-arrange-btn.on { background: #20507a; border-color: #20507a; color: #fff; }
+.split-pane { display: flex; flex-direction: column; flex: 45 1 0; min-height: 0; min-width: 0; }
+.split-panes .split-pane:first-child { flex-grow: 55; }
+.split-panes.split-side .split-pane { flex-grow: 2; }
+.split-panes.split-side .split-pane:first-child { flex-grow: 3; }
+/* The pane header is a GRID OF FIXED SLOTS (Tyler, 18 Dec 2026):
+   ‹ | name | › | Mine | 🔍, each control pinned to its own column
+   at a fixed track width, and the NAME alone taking the one
+   flexible track (minmax(0, 1fr), centred, ellipsis on overflow).
+   The switcher buttons used to hug the name in a flex row, so a
+   longer view name ("Janelle — your area" after "Main board")
+   pushed the › button sideways; and Mine's margin-left:auto made
+   the zoom toggle's place depend on whether Mine was there at all.
+   With fixed tracks, a control's position is a function of the
+   track list alone — the name's length, and Mine's presence or
+   absence (it is display:none when hidden; its track stays), can
+   move nothing. A control a pane doesn't have (no switcher on a
+   single-view pane, no Mine without an own view) simply leaves
+   its slot empty. */
+.split-pane-head {
+  flex: 0 0 auto; display: grid; align-items: center;
+  grid-template-columns: 1.6rem minmax(0, 1fr) 1.6rem 4.6rem 2.2rem;
+  column-gap: .35rem;
+  padding: .28rem .5rem; background: #efe9d8; color: #33302a;
+}
+.split-switch-prev { grid-column: 1; }
+.split-pane-name { grid-column: 2; min-width: 0; text-align: center; font-weight: 600; font-size: .92rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.split-switch-next { grid-column: 3; }
+.split-switch {
+  width: 1.6rem; height: 1.6rem; padding: 0; justify-self: center;
+  font-size: 1.05rem; line-height: 1; border-radius: 6px;
+}
+.split-mine { grid-column: 4; justify-self: center; padding: .18rem .6rem; border-radius: 999px; font-size: .85rem; }
+.split-mine.active { background: #20507a; border-color: #20507a; color: #fff; }
+.split-mine[hidden] { display: none; }
+.split-controls-toggle { grid-column: 5; justify-self: center; padding: .1rem .35rem; font-size: .9rem; line-height: 1.3; border-radius: 6px; background: transparent; border-color: transparent; }
+.split-controls-toggle.off { opacity: .45; }
+.split-pane .board-viewport {
+  flex: 1 1 auto; height: auto; min-height: 0;
+  margin: 0; border: none; border-radius: 0;
+}
+.split-pane .board-surface { border-radius: 0; box-shadow: none; }
+.split-panes.controls-hidden .board-controls { display: none; }
+/* The gallery's split-view story frame: a plain width/height box the
+   story's toggle sizes — the panes inside it stay flush as above. */
+.split-story-frame { display: flex; height: 600px; max-width: 100%; }
+.split-story-frame .split-panes { flex: 1 1 auto; }
 /* Marker readout tiles: the declared label over the bound marker's
    current value, centred in the tile. */
 .readout {
@@ -655,6 +868,10 @@ main { display: flex; gap: 1.5rem; align-items: flex-start; flex-wrap: wrap; }
 .readout-label { font-size: .78rem; text-transform: uppercase; letter-spacing: .06em; color: var(--muted, #666); }
 .readout-value { font-size: 1.05rem; color: var(--ink, #222); }
 .board-slot { position: absolute; padding: 2px; }
+/* A bare zone's slot (render.js stamps the class from the same
+   declaration): no padding, so bare cells at full pitch butt exactly
+   edge to edge. */
+.board-slot-bare { padding: 0; }
 /* A frame's slot is pointer-transparent end to end: the outline is
    drawn (behind the slots it surrounds — render.js emits frames
    first), but no tap, drag or drop ever lands on it, so play across
@@ -666,6 +883,22 @@ main { display: flex; gap: 1.5rem; align-items: flex-start; flex-wrap: wrap; }
   box-sizing: border-box;
   pointer-events: none;
   position: relative;
+}
+/* A frame's declared background art (render.js stamps the element
+   from the frame's `background` declaration): the printed board the
+   frame's zones map onto. A surface-level element positioned by
+   render.js as percentages of the BOARD — the same stamping as the
+   slots, so the art's rect is exactly the declared board-unit rect
+   (as a child of the frame it resolved against the frame's padding
+   box and drifted off the zones). Stretched to the rect exactly
+   (never tiled, never cropped), and pointer-transparent like the
+   frame itself — drags, taps and drops land on the zones above it,
+   never the art. */
+.board-frame-bg {
+  position: absolute;
+  background-size: 100% 100%;
+  background-repeat: no-repeat;
+  pointer-events: none;
 }
 /* A seat-declaring frame's one title: the seat's identity (the
    claiming player's name, else the seat label), sitting ON the top
@@ -690,11 +923,13 @@ main { display: flex; gap: 1.5rem; align-items: flex-start; flex-wrap: wrap; }
 .board-slot > div { display: flex; flex-direction: column; }
 .board-slot .component-title { margin: 0 0 2px; font-size: .86rem; color: #444; }
 .board-slot .zone { flex: 1; height: auto; min-height: 0; }
-/* Tight card zones: render.js sizes the frame to hug its cards (a single
-   row/fan at card size, inside the declared slot), so the frame must not
-   stretch to fill the slot like a free zone does. Overflow clips at the
-   declared maximum when a fan is squeezed to its narrowest step. */
-.board-slot .zone.zone-tight { flex: none; overflow: hidden; }
+/* Tight card zones: the frame is the declared slot in both dimensions
+   (render.js stamps the slot size inline), so it must not stretch to
+   fill the slot like a free zone does. Nothing here clips: a tight
+   zone is guidance like every zone (see .zone-contains below) — when
+   a fan is squeezed to its narrowest step, or a stack outgrows its
+   frame, the extra cards paint whole past the frame's edge. */
+.board-slot .zone.zone-tight { flex: none; }
 /* Vertical fan zones (render.js, declared `fan: 'vertical'`) are tight
    zones too: render.js sizes the frame one card wide and as tall as the
    downward cascade needs, and the pieces' inline top offsets do the
@@ -801,7 +1036,8 @@ main { display: flex; gap: 1.5rem; align-items: flex-start; flex-wrap: wrap; }
    game's name, the turn pill), the canvas filling what remains, and
    the chat bar along the bottom. The page itself never scrolls away
    from the canvas; the old side panel lives in a bottom sheet that
-   pops up over the canvas, and the turn actions float on the canvas.
+   pops up over the canvas, and the turn actions sit in a slim bar
+   directly above the chat bar.
    =========================================================================== */
 body.table-page {
   max-width: none;
@@ -904,16 +1140,19 @@ body.table-page {
 }
 .legend-chip.current { background: #fff8e1; border-color: #c9a227; }
 
-/* The floating action cluster: Submit/End turn + the draft controls,
-   parked above the zoom controls in the viewport's bottom-right. */
+/* The action bar: Submit/End turn + the draft controls + Replay,
+   in a slim bar of its own in the shell directly above the chat
+   bar (Tyler, 18 Dec 2026 — the cluster used to float on the canvas
+   over the board). A flex row in the body column, right-aligned;
+   it never overlaps the canvas or the split panes, and the fixed
+   sheet covers it when open, as it covers the canvas. */
 .board-actions {
-  position: absolute;
-  right: 8px;
-  bottom: 52px;
-  z-index: 7;
+  flex: 0 0 auto;
   display: flex;
   gap: 6px;
   align-items: center;
+  justify-content: flex-end;
+  padding: .4rem .6rem 0;
 }
 .board-actions[hidden] { display: none; }
 .board-actions button {
@@ -1067,3 +1306,120 @@ body.table-page {
 .join-form label { display: flex; flex-direction: column; gap: .3rem; font-weight: 600; }
 .join-form input { padding: .45rem .55rem; border: 1px solid #bbb; border-radius: 6px; font: inherit; }
 .join-form button { align-self: flex-start; font-weight: 600; }
+
+/* The Setup editor page (web/editor.html, item 3c chunk 1): a setup
+   picker, the real board renderer as the preview, and a side panel —
+   a component list plus the selected component's fields. Editable
+   presentation fields are inputs; locked (gameplay) fields render as
+   plain read-only rows. Desktop layout (Tyler's approved mockup,
+   18 Dec 2026): the setup picker is a chip bar across the full width
+   at the top; below it a slim header line (setup name, draft status,
+   the published banner with Unpublish, and the draft actions
+   right-aligned) over the work area, which is the canvas taking the
+   whole main area on the left and a right rail stacking Selected,
+   Components, Views and Panes. On narrow screens everything stacks:
+   setups bar, canvas, then the rail sections. The page opts out of
+   the shared main flex (which would sit the two blocks side by
+   side) and widens past the app-wide 980px so the canvas gets the
+   room the mockup gives it. */
+body.editor-body { max-width: 1560px; }
+main.editor-page { display: block; }
+main.editor-page > .panel-block { margin-bottom: 1rem; }
+.editor-setups-bar { display: flex; align-items: center; flex-wrap: wrap; gap: .4rem .6rem; }
+.editor-setups-bar h2 { margin: 0; }
+.editor-setups-bar + .hint { margin: .5rem 0 0; }
+.editor-setups { display: flex; flex-wrap: wrap; gap: .4rem; }
+.editor-setup {
+  padding: .4rem .8rem; border: 1px solid #bbb; border-radius: 999px;
+  background: #fff; color: #333; font: inherit; font-size: .9rem; cursor: pointer;
+}
+.editor-setup-open { background: #20507a; border-color: #20507a; color: #fff; }
+.editor-topline { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .8rem; margin-bottom: .5rem; }
+.editor-topline h2 { margin: 0; }
+.editor-topline .hint { margin: 0; }
+.editor-publine { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .6rem; }
+.editor-publine:has(> :not([hidden])) { margin-bottom: .5rem; }
+.editor-publine .hint { margin: 0; flex: 1 1 auto; }
+.editor-publine button { font: inherit; font-size: .9rem; padding: .35rem .7rem; cursor: pointer; }
+.editor-surfaceline { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .8rem; margin-bottom: .5rem; font-size: .9rem; }
+.editor-surfaceline .editor-surface-label { font-weight: 600; }
+.editor-surfaceline label { display: inline-flex; align-items: center; gap: .35rem; }
+.editor-surfaceline input[type="text"] { font: inherit; width: 9.5rem; }
+.editor-surfaceline button { font: inherit; font-size: .9rem; padding: .35rem .7rem; cursor: pointer; }
+.editor-surfaceline .hint { margin: 0; }
+.editor-actions { display: flex; flex-wrap: wrap; gap: .4rem; margin-left: auto; }
+.editor-actions button { font: inherit; font-size: .9rem; padding: .35rem .7rem; cursor: pointer; }
+.editor-layout { display: flex; gap: 1rem; align-items: flex-start; flex-wrap: wrap; }
+.editor-preview { flex: 1 1 420px; min-width: 300px; }
+.editor-preview .board-viewport { height: 70vh; }
+.editor-unplaced { margin-top: .8rem; }
+.editor-side { flex: 0 1 340px; min-width: 280px; display: flex; flex-direction: column; gap: .8rem; }
+.editor-rail-card { background: #fbf9f2; border: 1px solid var(--line, #d9d2c2); border-radius: 10px; padding: .6rem .7rem; }
+.editor-side h3 { margin: .4rem 0; font-size: .95rem; }
+.editor-rail-card h3 { margin-top: 0; }
+@media (max-width: 760px) {
+  .editor-actions { margin-left: 0; }
+  .editor-side { flex-basis: 100%; }
+}
+.editor-components { display: flex; flex-direction: column; gap: .25rem; max-height: 40vh; overflow-y: auto; }
+.editor-comp {
+  display: flex; justify-content: space-between; gap: .5rem; text-align: left;
+  padding: .3rem .55rem; border: 1px solid #ccc; border-radius: 6px;
+  background: #fff; color: #333; font: inherit; font-size: .88rem; cursor: pointer;
+}
+.editor-comp-kind { color: #888; font-size: .8rem; }
+.editor-selected { outline: 3px solid #e8a33d !important; outline-offset: 1px; }
+button.editor-selected { outline-offset: 0; }
+.editor-fields-head { font-weight: 700; margin: .2rem 0 .5rem; }
+.editor-field { display: flex; align-items: center; gap: .5rem; margin-bottom: .4rem; font-size: .9rem; }
+.editor-field > span:first-child { flex: 0 0 6.5rem; font-weight: 600; }
+.editor-field input[type="number"] { width: 6rem; }
+.editor-field input[type="text"] { flex: 1; min-width: 0; }
+.editor-field input { padding: .3rem .45rem; border: 1px solid #bbb; border-radius: 6px; font: inherit; }
+.editor-locked { color: #666; }
+.editor-locked-value { font-weight: 400; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Setup editor chunk 2: preview modes, view outlines + drawing, panes. */
+.editor-preview-col { flex: 1 1 420px; min-width: 300px; }
+.editor-preview-modes { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; margin-bottom: .5rem; }
+.editor-preview-modes button { font: inherit; font-size: .9rem; padding: .35rem .7rem; cursor: pointer; }
+.editor-preview-modes .editor-mode-on { background: #20507a; border-color: #20507a; color: #fff; }
+.editor-views { display: flex; flex-direction: column; gap: .25rem; }
+.editor-add-btn {
+  font: inherit; font-size: .9rem; text-align: left; padding: .4rem .6rem; cursor: pointer;
+  background: none; border: 1px dashed #aaa; border-radius: 8px; margin-top: .25rem;
+}
+.editor-field select { flex: 1; min-width: 0; padding: .3rem .45rem; border: 1px solid #bbb; border-radius: 6px; font: inherit; }
+.editor-view-rect {
+  position: absolute; box-sizing: border-box; z-index: 6; pointer-events: none;
+  border: 2px dashed #e8a33d; background: rgba(232, 163, 61, .07);
+}
+.editor-view-rect-selected { border-style: solid; background: rgba(232, 163, 61, .13); }
+.editor-view-tag {
+  position: absolute; top: 0; left: 0; pointer-events: auto; cursor: grab; user-select: none;
+  touch-action: none; background: #e8a33d; color: #1c1a15; font-size: 11px; font-weight: 600;
+  line-height: 1.5; padding: 0 6px; border-radius: 0 0 6px 0; white-space: nowrap;
+}
+.editor-view-resize {
+  position: absolute; right: -8px; bottom: -8px; width: 14px; height: 14px; pointer-events: auto;
+  background: #e8a33d; border: 2px solid #fff; border-radius: 50%; cursor: nwse-resize; touch-action: none;
+}
+.editor-draw-overlay {
+  position: absolute; inset: 0; z-index: 20; cursor: crosshair; touch-action: none;
+  background: rgba(24, 24, 36, .14);
+}
+.editor-draw-band { position: absolute; border: 2px solid #e8a33d; background: rgba(232, 163, 61, .16); }
+.editor-marquee { position: fixed; border: 2px solid #e8a33d; background: rgba(232, 163, 61, .13); pointer-events: none; z-index: 60; }
+.editor-split-frame { display: flex; flex-direction: column; height: 70vh; margin: 0 auto; max-width: 100%; }
+.editor-split-frame .split-panes { flex: 1 1 auto; min-height: 0; }
+.editor-pane { border: 1px solid #c9c4b4; border-radius: 8px; padding: .5rem; margin-bottom: .5rem; }
+.editor-pane-head { display: flex; align-items: center; gap: .3rem; margin-bottom: .4rem; }
+.editor-pane-title { font-weight: 700; margin-right: auto; }
+.editor-pane-share { font-size: .85rem; color: #555; display: flex; align-items: center; gap: .25rem; }
+.editor-pane-share input { width: 4rem; padding: .2rem .35rem; border: 1px solid #bbb; border-radius: 6px; font: inherit; }
+.editor-pane-view { display: flex; align-items: center; gap: .3rem; padding: .2rem 0; font-size: .9rem; }
+.editor-pane-view > span:first-child { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.editor-pane-add { display: flex; gap: .4rem; margin-top: .4rem; }
+.editor-pane-add select { flex: 1; min-width: 0; padding: .3rem .45rem; border: 1px solid #bbb; border-radius: 6px; font: inherit; }
+.editor-pane-add button { font: inherit; font-size: .9rem; padding: .3rem .6rem; cursor: pointer; }
+.editor-mini-btn { font: inherit; font-size: .8rem; line-height: 1; padding: .25rem .4rem; cursor: pointer; }
+.editor-mini-btn:disabled { opacity: .35; cursor: default; }

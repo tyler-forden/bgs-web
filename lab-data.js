@@ -74,6 +74,19 @@ export const REFERENCE_GAMES = [
     playtest: 'None yet — the dummy game carries the playtest history.',
   },
   {
+    name: 'Railroad Ink',
+    stage: 'playtesting',
+    pitch: 'Roll-and-write route building: every player draws the same four rolled routes onto their own 7×7 board to connect its exits into networks.',
+    parts: {
+      Objective: 'Highest total after 7 rounds — Networks + Longest Highway + Longest Railway + Central spaces − Errors (ties: fewest Errors, then a draw).',
+      Contents: 'Four custom dice (3 route dice + 1 station die, faces printed twice) in a shared GM-rolled tray; per player a printed board (background art with the exits outside the perimeter) with 49 bare cell zones, six Special Route tiles (the standard edition\u2019s six), a hand zone; a Round counter; one GM-filled scorecard.',
+      Setup: 'Boards in a 2×2 grid on one canvas; dice standing in the tray; Round counter at 1; specials unspent.',
+      Flow: 'Each round the GM rolls the tray, declares every claimed player awaited and spawns the four rolled tiles into each hand; players place simultaneously on their own boards (rotate/flip toolbar) and submit; the GM rules each board independently, scores all boards after round 7 and sets the winner marker.',
+    },
+    brief: 'The brief field of setups/railroad-ink.json (= games/railroad-ink/brief.md; specials verified against Tyler\u2019s physical board, brief D7).',
+    playtest: 'Launched for playtesting 17 Dec 2026 — Tyler playtests first.',
+  },
+  {
     name: 'Ninety-nine (2 players + dummy)',
     stage: 'in live playtest',
     pitch: 'The 2-player form: a third, face-down hand whose cards the live players play in turn.',

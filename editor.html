@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Setup editor — Board Game Sandbox</title>
+<link rel="stylesheet" href="style.css">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#f6f4ef">
+</head>
+<body class="editor-body">
+<header>
+  <div class="header-row">
+    <button id="menu-btn" class="menu-btn" aria-label="Menu" aria-haspopup="true">☰</button>
+    <h1>🛠️ Setup editor</h1>
+  </div>
+  <nav id="menu" class="menu" hidden>
+    <a class="menu-item" href="/create.html">➕ New game</a>
+    <a class="menu-item" href="/gallery.html">Component gallery</a>
+    <a class="menu-item" href="/games.html">Games</a>
+    <a class="menu-item" href="/lab.html">Game lab</a>
+    <a class="menu-item" href="/editor.html">🛠️ Setup editor</a>
+    <a class="menu-item" href="/join.html">🚪 Join a game</a>
+    <a class="menu-item" id="menu-install" href="#" hidden>📲 Install app</a>
+    <button class="menu-item" id="menu-notify" type="button" hidden>🔔 Notifications</button>
+    <a class="menu-item" href="/token.html">🔑 API token</a>
+    <a class="menu-item" id="menu-change-name" href="/name.html?edit=1">✏️ Change name</a>
+  </nav>
+  <p class="hint"><a href="/">← Back to the table</a></p>
+</header>
+
+<main class="editor-page">
+  <section class="panel-block">
+    <div class="editor-setups-bar">
+      <h2>Setups</h2>
+      <div id="editor-setups" class="editor-setups"></div>
+    </div>
+    <p class="hint">The editor changes how a setup LOOKS — component
+      position and size, the board's size, display names, declared
+      colours, the canvas colour and image (the mat the setup plays
+      on, set in the header once a setup is open), a zone's internal
+      padding and border placement, and
+      the canvas views and panes a table renders through.
+      IDs, types, counts and every gameplay property are locked, in
+      this page and again on the server when a draft is saved. A saved
+      draft is only a draft: it changes nothing about new tables or
+      live games. <strong>Play this draft</strong> runs it as a
+      disposable preview table so you can see it in action, and
+      <strong>Publish</strong> makes a saved draft the live setup for
+      NEW tables (existing tables never change) until you unpublish
+      it.</p>
+  </section>
+
+  <section class="panel-block" id="editor-work" hidden>
+    <div class="editor-topline">
+      <h2 id="editor-title">Setup</h2>
+      <p id="editor-status" class="hint" role="status"></p>
+      <div class="editor-actions">
+        <button id="editor-save" type="button">Save draft</button>
+        <button id="editor-play" type="button">▶ Play this draft</button>
+        <button id="editor-publish" type="button">Publish draft as the live setup</button>
+        <button id="editor-revert" type="button">Revert working copy to the base setup</button>
+        <button id="editor-delete-draft" type="button">Delete my saved draft</button>
+      </div>
+    </div>
+    <div class="editor-publine">
+      <p id="editor-published" class="hint" hidden></p>
+      <button id="editor-unpublish" type="button" hidden>Unpublish — back to the bundled setup</button>
+    </div>
+    <div class="editor-surfaceline">
+      <span class="editor-surface-label">Canvas — the mat this setup plays on</span>
+      <label>Colour
+        <input id="editor-canvas-color" type="text" data-field="canvas-color">
+        <input id="editor-canvas-swatch" type="color">
+      </label>
+      <label>Image
+        <input id="editor-canvas-image" type="file" accept="image/*" data-field="canvas-image">
+      </label>
+      <button id="editor-canvas-image-clear" type="button" hidden>Remove image</button>
+      <span id="editor-canvas-note" class="hint"></span>
+    </div>
+    <div class="editor-layout">
+      <div class="editor-preview-col">
+        <div class="editor-preview-modes">
+          <button id="editor-mode-board" type="button">Board</button>
+          <button id="editor-mode-split" type="button">Split views</button>
+          <span id="editor-split-widths" hidden>
+            <button id="editor-width-phone" type="button">Phone shape</button>
+            <button id="editor-width-desktop" type="button">Desktop shape</button>
+          </span>
+          <span id="editor-draw-note" class="hint" hidden>Drag on the board
+            to draw the view's rectangle.
+            <button id="editor-draw-cancel" type="button">Cancel</button></span>
+        </div>
+        <div id="editor-preview" class="editor-preview"></div>
+      </div>
+      <aside class="editor-side">
+        <section class="editor-rail-card">
+          <h3>Selected</h3>
+          <div id="editor-fields" class="editor-fields">
+            <p class="hint">Tap a component on the board, or pick one from
+              the list, to edit its presentation.</p>
+          </div>
+        </section>
+        <section class="editor-rail-card">
+          <h3>Components</h3>
+          <div id="editor-components" class="editor-components"></div>
+        </section>
+        <section class="editor-rail-card">
+          <h3>Views</h3>
+          <div id="editor-views" class="editor-views"></div>
+          <div id="editor-view-fields" class="editor-fields"></div>
+        </section>
+        <section class="editor-rail-card">
+          <h3>Panes</h3>
+          <div id="editor-panes" class="editor-panes"></div>
+        </section>
+      </aside>
+    </div>
+  </section>
+</main>
+
+<script type="module" src="editor.js"></script>
+</body>
+</html>

@@ -16,6 +16,7 @@
 import { computeGhosts } from './ghost.js';
 import { usernameFromSearch } from './url-params.js';
 import { api, idemKey } from './api.js';
+import { supplyAccepts } from './engine.js';
 import {
   SEAT_GATED_TYPES,
   summaryToState,
@@ -59,6 +60,7 @@ import {
   zoneComponentEl,
   scorecardEl,
   boardComponentEl,
+  canvasColorOf,
   placedOnBoard,
   statusText,
   seatRowEl,
@@ -78,6 +80,7 @@ import {
   dieFaceLabel,
 } from './render.js';
 import { createBoardEnv } from './boardenv.js';
+import { splitDeclarationOf, createSplitPanes } from './splitview.js';
 import { wireMenu } from './menu.js';
 import { createAccordion, applyAccordion } from './accordion.js';
 
@@ -103,6 +106,18 @@ let lastSyncDoneAt = 0; // ms when the last /sync request settled (0 = never)
 let pollRunning = false;
 let pollAgain = false;
 let pickedUp = null; // { kind:'piece', pieceId } | { kind:'spawn', supplyId }
+// The HTML5 drag currently in flight (same shape as pickedUp), tracked
+// from dragstart to dragend: a drop target's dragover cannot read the
+// dataTransfer payload, so this is how a target with a `canDrop`
+// predicate judges the drag mid-flight and refuses it (no highlight,
+// no drop) instead of letting the gesture complete.
+let activeDrag = null;
+// The piece whose contextual toolbar is open (the piece toolbar —
+// Tyler, 17 Dec 2026): set by tapping a piece that declares toolbar
+// actions, cleared by tapping it again, tapping empty canvas, or the
+// piece leaving the board. Selection is view state only — the actions
+// themselves are ordinary movements/rolls when pressed.
+let selectedPieceId = null;
 let pollTimer = null;
 // Optimistic moves (open tables + the GM's own moves): actions applied
 // locally at once and sent in the background, in order, through this
@@ -143,12 +158,32 @@ let playedEntrySeqs = new Set();
 // board wholesale — the transform must survive that; the live
 // elements are re-registered on each render's mount pass.
 const boardEnv = createBoardEnv();
+// Canvas split views (web/splitview.js): when the open table's setup
+// declared views + a split, render() builds the first board as panes
+// through this pane set instead of the single canvas. The set is
+// created once per (table, declaration) — its pane states (current
+// views, camera transforms) survive render()'s wholesale rebuilds
+// the way the board environment's do — and dropped the moment the
+// table or declaration changes.
+let splitPanes = null;
+let splitPanesKey = null;
 // The Game master section is an accordion, SHRUNK by default (Tyler,
 // 15 Dec 2026): the open/closed choice lives in this one state object
 // (web/accordion.js), render() re-applies it on every pass so polling
 // never resets it, and a stored 'open' in this browser is the only way
 // it ever starts expanded.
 const gmAccordion = createAccordion(localStorage);
+
+// Scorecard fold choices: a card's header folds its body away under
+// the bar (web/render.js). The viewer's tap is kept here, per card,
+// for the session, so the poll re-render never reopens a card they
+// shut. A card they have NOT tapped starts by the approved default
+// (Tyler approved the gallery draft, 18 Dec 2026 — the same rule the
+// gallery drafts with): folded on narrow screens (the stylesheet's
+// phone breakpoint, 640px), expanded on wider ones.
+const scorecardFoldOpen = new Map();
+const scorecardDefaultOpen = () =>
+  !(typeof window !== 'undefined' && typeof window.innerWidth === 'number' && window.innerWidth <= 640);
 
 // The ledger view filter (All / Chat only / Ledger only): the viewer's
 // own choice, persisted like the accordion's (web/render.js). render()
@@ -291,6 +326,8 @@ function openTable(id) {
   draftViewCache = null;
   draftLoaded = false;
   boardEnv.reset();
+  splitPanes = null;
+  splitPanesKey = null;
   syncShareUrl();
   $('#table-area').hidden = false;
   $('#chat-bar').hidden = false;
@@ -393,6 +430,17 @@ function pollOnReturn() {
   wakeSync(true);
 }
 
+// Tapping anywhere that is not a piece closes an open piece toolbar
+// (taps ON a piece are claimed by the piece's own handlers, which
+// stop propagation, so this only ever sees the empty-canvas taps and
+// taps on other furniture).
+document.addEventListener('click', (ev) => {
+  if (!selectedPieceId) return;
+  if (ev.target && ev.target.closest && ev.target.closest('.piece')) return;
+  selectedPieceId = null;
+  render();
+});
+
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) pollOnReturn();
 });
@@ -403,6 +451,12 @@ if (typeof window !== 'undefined' && window.addEventListener) {
   // page from its back/forward cache may fire neither visibility nor
   // focus, but it always fires pageshow.
   window.addEventListener('pageshow', pollOnReturn);
+  // A resize can flip the split panes' form factor (stacked ↔ side
+  // by side) and changes every pane's window: relayout and let the
+  // cameras re-clamp/re-apply against the new sizes.
+  window.addEventListener('resize', () => {
+    if (splitPanes) splitPanes.mountAll();
+  });
 }
 document.addEventListener('pageshow', pollOnReturn);
 
@@ -768,11 +822,31 @@ function cancelPlayback(snap = true) {
 // The live piece elements (ghosts excluded — a ghost is an overlay,
 // not the piece), keyed by piece id, with their screen rects: the
 // "before" picture a step's animation starts from.
+// Split views render the board once per pane, so a piece can have
+// one element per pane. Playback (and the dice tumble) should work
+// on the copy the viewer can actually SEE — the one whose centre
+// sits inside its own viewport; the other panes' copies update
+// statically with the render. On a single-canvas table there is only
+// ever one copy and the preference never engages.
+function elVisibleInOwnViewport(el) {
+  const vp = el.closest('.board-viewport');
+  if (!vp || typeof el.getBoundingClientRect !== 'function') return true;
+  const r = el.getBoundingClientRect();
+  const v = vp.getBoundingClientRect();
+  if (!r.width || !v.width) return true;
+  const cx = r.left + r.width / 2;
+  const cy = r.top + r.height / 2;
+  return cx >= v.left && cx <= v.right && cy >= v.top && cy <= v.bottom;
+}
+
 function capturePieceEls() {
   const map = new Map();
   for (const el of document.querySelectorAll('[data-piece-id]')) {
     if (el.classList.contains('ghost')) continue;
-    if (!map.has(el.dataset.pieceId)) {
+    const kept = map.get(el.dataset.pieceId);
+    if (!kept) {
+      map.set(el.dataset.pieceId, { el, rect: el.getBoundingClientRect() });
+    } else if (!elVisibleInOwnViewport(kept.el) && elVisibleInOwnViewport(el)) {
       map.set(el.dataset.pieceId, { el, rect: el.getBoundingClientRect() });
     }
   }
@@ -780,10 +854,13 @@ function capturePieceEls() {
 }
 
 function findPieceEl(pieceId) {
+  let first = null;
   for (const el of document.querySelectorAll('[data-piece-id]')) {
-    if (el.dataset.pieceId === pieceId && !el.classList.contains('ghost')) return el;
+    if (el.dataset.pieceId !== pieceId || el.classList.contains('ghost')) continue;
+    if (!first) first = el;
+    if (elVisibleInOwnViewport(el)) return el;
   }
-  return null;
+  return first;
 }
 
 // A supply's on-screen rect, for the pool-tracking animations — or
@@ -1145,6 +1222,7 @@ function saveDraft() {
 function clearDraft() {
   draft = null;
   draftViewCache = null;
+  selectedPieceId = null;
   saveDraft();
 }
 
@@ -1259,13 +1337,15 @@ function draftAction(type, payload) {
 // shows them the whole turn. Undoing the roll step in the draft
 // removes the reference; the sealed record itself stays on the
 // server, unspent, exactly as the engine keeps it.
-async function sealedDraftRoll(comp) {
+async function sealedDraftRoll(comp, onlyIds = null) {
   const gate = draftGateError('dice_rolled');
   if (gate) throw new Error(gate);
   if (!draft) draft = createDraft(summaryToState(summary));
   const state = draftState(draft);
   const dice = Object.values(state.pieces).filter(
-    (p) => p.location && p.location.component === comp.id && isDieData(p)
+    (p) =>
+      p.location && p.location.component === comp.id && isDieData(p) &&
+      (!onlyIds || onlyIds.includes(p.id))
   );
   if (dice.length === 0) {
     throw new Error(`no dice in ${comp.label} to roll`);
@@ -1507,6 +1587,19 @@ $('#undo-turn').addEventListener('click', () =>
   })
 );
 
+// Start: the seated player's press declares the table ready-to-start
+// (its own route, like chat — a declaration, never a movement). The
+// render above swaps the button for the waiting note once the
+// marker lands.
+$('#start-game').addEventListener('click', () =>
+  act(async () => {
+    await api('POST', `/api/tables/${tableId}/start`, {
+      actor: username,
+      idempotencyKey: idemKey(),
+    });
+  })
+);
+
 // --- Chat ----------------------------------------------------------------------
 // A message posts through its own route and lands as a standalone
 // ledger entry at once — it is NOT a movement: it never joins a turn
@@ -1616,18 +1709,20 @@ function completeMove(drag, to) {
 // The table screen is a fixed shell: slim header (hamburger, game
 // name, turn pill), the canvas filling the rest, and a chat bar along
 // the bottom. The old side panel lives in a bottom SHEET that pops up
-// over the canvas (Admin / Table / Log tabs); the turn actions
-// float on the canvas itself, grouped with the zoom controls, when
-// the table has a canvas — a table with no board keeps them in the
-// sheet, as before. The legend strip sits on the canvas (overlaid at
-// its top-left) when a board carries it into a viewport, and in the
-// flow of the board column when there is no board.
+// over the canvas (Admin / Table / Log tabs); the turn actions sit in
+// a slim bar of their own directly above the chat bar (Tyler, 18 Dec
+// 2026 — they used to float on the canvas), when the table has a
+// canvas — a table with no board keeps them in the sheet, as before.
+// The legend strip sits on the canvas (overlaid at its top-left) when
+// a board carries it into a viewport, and in the flow of the board
+// column when there is no board.
 //
-// The cluster and legend elements are created ONCE and held by
-// reference: render() rebuilds the components area wholesale, so each
-// render's mount pass moves them into the freshly built viewport —
-// an element held in a variable survives the rebuild that would
-// otherwise sweep it away with the old viewport.
+// The legend element is created ONCE and held by reference: render()
+// rebuilds the components area wholesale, so each render's mount pass
+// moves it into the freshly built viewport — an element held in a
+// variable survives the rebuild that would otherwise sweep it away
+// with the old viewport. The action cluster needs no such ferrying:
+// its home is the shell itself, inserted before the chat bar below.
 
 const legendEl = $('#canvas-legend');
 
@@ -1659,8 +1754,8 @@ floatDiscardDraft.type = 'button';
 floatDiscardDraft.id = 'float-discard-draft';
 floatDiscardDraft.textContent = 'Discard';
 floatDiscardDraft.addEventListener('click', discardDraft);
-// Replay last turn rides in the cluster too, as a rewind arrow beside
-// the zoom controls (Tyler, 16 Dec 2026): it left the sheet's Table
+// Replay last turn rides in the cluster too, as a rewind arrow
+// (Tyler, 16 Dec 2026): it left the sheet's Table
 // view — replay is a canvas act, watched on the board it replays.
 // Wired directly rather than through act(), like the sheet button
 // before it: replay is view-only, and act() would cancel the very
@@ -1673,6 +1768,19 @@ floatReplay.title = 'Replay last turn';
 floatReplay.setAttribute('aria-label', 'Replay last turn');
 floatReplay.addEventListener('click', () => replayLastTurn());
 clusterEl.append(floatDraftUndo, floatDraftRedo, floatDiscardDraft, floatEndTurn, floatReplay);
+// The cluster's one home: a slim bar in the shell directly above the
+// chat bar (body is a flex column — header, canvas, this bar, chat
+// bar). It is placed once and never moves; render() only toggles its
+// visibility. The sheet (fixed, z-index 90) covers it when open,
+// exactly as it covers the canvas. Placement is by re-append: the
+// cluster then the chat bar are appended to the body in that order,
+// which puts the bar immediately before the chat bar among the
+// in-flow children (the sheet, scrim and toasts are fixed and do not
+// take part in the flow) — appendChild is used rather than
+// ChildNode.before so the test harness's DOM shim, which implements
+// only appendChild moves, places it the same way.
+document.body.appendChild(clusterEl);
+document.body.appendChild($('#chat-bar'));
 
 // --- The bottom sheet ---------------------------------------------------------
 // One sheet, three views (Tyler, 16 Dec 2026): Admin (the GM's manual
@@ -1742,7 +1850,21 @@ function readDrag(e) {
 }
 
 function addDropTarget(el, onDrop) {
+  // A handler may carry a `canDrop(drag)` predicate (the supply drop
+  // does — see env.supplyDrop): a drag it refuses is not a drop here
+  // AT ALL. The dragover is not prevented (the browser shows the
+  // no-drop cursor and the drop event never fires), no highlight is
+  // shown, a drop that somehow still lands is ignored, and a tap-drop
+  // onto the target just puts the piece back down. The refusal is
+  // judged from the table's own declarations, so the gesture itself
+  // is impossible — not merely rejected after the fact.
+  const refuses = (drag) =>
+    !!(drag && typeof onDrop.canDrop === 'function' && !onDrop.canDrop(drag));
   el.addEventListener('dragover', (e) => {
+    if (refuses(activeDrag)) {
+      el.classList.remove('drop-target');
+      return;
+    }
     e.preventDefault();
     el.classList.add('drop-target');
   });
@@ -1750,15 +1872,47 @@ function addDropTarget(el, onDrop) {
   el.addEventListener('drop', (e) => {
     e.preventDefault();
     el.classList.remove('drop-target');
+    activeDrag = null;
     const drag = readDrag(e);
-    if (drag) act(() => onDrop(drag, e));
+    if (drag && !refuses(drag)) act(() => onDrop(drag, e));
   });
   el.addEventListener('click', () => {
     if (pickedUp) {
       const drag = pickedUp;
       pickedUp = null;
+      if (refuses(drag)) {
+        render(); // refused: the piece is simply put back down
+        return;
+      }
       act(() => onDrop(drag, null));
+      return;
     }
+    // Nothing in hand: a SELECTED toolbar piece is the tap-move
+    // source. Its tap selected it (and opened its toolbar) rather
+    // than picking it up — selection is a deliberate in-place state,
+    // the toolbar's presses re-orient the piece where it stands —
+    // so the move completes here, on a tap landing on the target's
+    // own surface, exactly as a tap-drop completes for an in-hand
+    // piece (Tyler's Railroad Ink report, 18 Dec 2026: tap-tap did
+    // nothing for rotate/flip tiles; only drag worked). A tap
+    // landing on a PIECE never takes this path — piece taps keep
+    // their own meanings — so working one tile's toolbar and then
+    // tapping another piece can never move the first tile by
+    // accident. And a selected piece already standing in this
+    // target is left alone: the tap is not a re-drop into its own
+    // zone. Handlers declare where they land a piece in a `target`
+    // property ({ component, cell? } — env.zoneDrop / gridDrop /
+    // supplyDrop), the same way supplyDrop declares `canDrop`.
+    if (!selectedPieceId) return;
+    const t = onDrop.target;
+    if (t && t.component) {
+      const cur = (effectiveSummary().pieces[selectedPieceId] || {}).location;
+      if (cur && cur.component === t.component &&
+        (t.cell == null || cur.cell === t.cell)) return;
+    }
+    const drag = { kind: 'piece', pieceId: selectedPieceId };
+    if (refuses(drag)) return;
+    act(() => onDrop(drag, null));
   });
 }
 
@@ -1766,6 +1920,29 @@ function piecesAt(componentId, cell) {
   return Object.values(effectiveSummary().pieces).filter(
     (p) => p.location.component === componentId && (cell == null || p.location.cell === cell)
   );
+}
+
+// Arrival ranks for `sort: 'arrival'` zones (web/render.js): a piece's
+// rank is the ledger sequence of the LAST action that placed it — a
+// spawn or a move — so within a zone the ranks read as the order the
+// pieces arrived there, and the newest arrival ranks highest. Derived
+// from the committed ledger the page already holds; a removal clears
+// the rank (a later re-spawn earns a fresh one). A piece with no rank
+// was placed by a local fold ahead of the ledger — a draft or submitted
+// turn of mine — and the renderer settles those last, as the newest.
+function arrivalRanks() {
+  const ranks = new Map();
+  for (const entry of entries) {
+    for (const a of entry.actions || []) {
+      const p = a.payload || {};
+      if ((a.type === 'piece_spawned' || a.type === 'piece_moved') && p.pieceId) {
+        if (typeof a.seq === 'number') ranks.set(p.pieceId, a.seq);
+      } else if (a.type === 'piece_removed' && p.pieceId) {
+        ranks.delete(p.pieceId);
+      }
+    }
+  }
+  return ranks;
 }
 
 // --- Ghost pieces (pending GM turns) ----------------------------------------
@@ -1823,8 +2000,104 @@ function restoreCellEdit(saved) {
   }
 }
 
+// The client mirror of the engine's rollPermittedError: may the
+// current viewer roll this zone's dice at all? (The engine enforces
+// the same rule in the roll operations — this only decides whose
+// controls are drawn.) No `rollBy` declaration — or "any" — is the
+// sandbox default: anyone may roll.
+function rollAllowedFor(comp) {
+  if (!comp || comp.rollBy == null || comp.rollBy === 'any') return true;
+  if (!username) return false;
+  if (comp.rollBy === 'gm') return !!(summary && summary.gmMode && summary.gmUsername === username);
+  if (comp.rollBy === 'seated') {
+    return !!summary && (summary.seats || []).some((s) => s.username === username);
+  }
+  return true;
+}
+
+// The actions the piece toolbar offers for a piece, computed from the
+// piece's own declared capabilities and the table's gates: rotate each
+// way (its prototype declared `rotate`), flip (declared `flip`), and —
+// for a die standing in a DICE TRAY — a reroll, when the tray offers
+// rolls at all and this viewer may roll them. Order is the toolbar's
+// order. A piece with none of these gets no toolbar (and keeps the
+// ordinary pick-up tap).
+function pieceActionsFor(piece) {
+  const actions = [];
+  if (!piece) return actions;
+  if (piece.rotate === true) {
+    actions.push({ id: 'rotate-left', icon: '⟲', label: 'Rotate left' });
+    actions.push({ id: 'rotate-right', icon: '⟳', label: 'Rotate right' });
+  }
+  if (piece.flip === true) {
+    actions.push({ id: 'flip', icon: '⇋', label: 'Flip' });
+  }
+  if (isDieData(piece) && piece.location && summary) {
+    const zone = (summary.components || []).find((c) => c.id === piece.location.component);
+    if (zone && zone.tray === true && zone.roll !== false && rollAllowedFor(zone)) {
+      actions.push({ id: 'reroll', icon: '↻', label: 'Reroll this die' });
+    }
+  }
+  return actions;
+}
+
+// Roll a zone's dice — all of them, or only the named subset (a tray
+// die's toolbar reroll). Always the server's roll; where it lands
+// follows the table (public at once, or sealed into the local draft),
+// exactly as the zone's own Roll control has always behaved.
+function rollZoneDice(comp, onlyIds = null) {
+  act(async () => {
+    if (!username) throw new Error('pick a username first');
+    if (draftMode()) {
+      await sealedDraftRoll(comp, onlyIds);
+      return;
+    }
+    await settleOptimistic();
+    const res = await api('POST', `/api/tables/${tableId}/roll`, {
+      actor: username,
+      zone: comp.id,
+      ...(onlyIds ? { pieceIds: onlyIds } : {}),
+      idempotencyKey: idemKey(),
+    });
+    await animateDiceTumble((res.rolls || []).map((r) => r.pieceId));
+  });
+}
+
+// A toolbar button was pressed. Rotate/flip are ordinary movements of
+// the new orientation (the piece_oriented movement — routed like any
+// move: into the draft on a GM table, optimistic elsewhere), computed
+// from the piece's CURRENT orientation in the effective state; a
+// reroll goes through the roll path for that one die. The selection
+// stays open across the re-render so a player can turn a tile twice
+// in a row; it clears itself when the piece leaves the board.
+function runPieceAction(piece, actionId) {
+  if (actionId === 'reroll') {
+    if (!summary) return;
+    const zone = (summary.components || []).find(
+      (c) => piece.location && c.id === piece.location.component
+    );
+    if (zone) rollZoneDice(zone, [piece.id]);
+    return;
+  }
+  act(() => {
+    const current = effectiveSummary().pieces[piece.id] || piece;
+    const facing = Number.isInteger(current.facing) ? current.facing : 0;
+    const flipped = current.flipped === true;
+    if (actionId === 'rotate-left') {
+      routeAction('piece_oriented', { pieceId: piece.id, facing: (facing + 3) % 4, flipped });
+    } else if (actionId === 'rotate-right') {
+      routeAction('piece_oriented', { pieceId: piece.id, facing: (facing + 1) % 4, flipped });
+    } else if (actionId === 'flip') {
+      routeAction('piece_oriented', { pieceId: piece.id, facing, flipped: !flipped });
+    }
+  });
+}
+
 function render() {
   if (!summary) return;
+  // A selection whose piece has left the board (removed, or the table
+  // changed under it) closes its toolbar by itself.
+  if (selectedPieceId && !summary.pieces[selectedPieceId]) selectedPieceId = null;
   const cellEdit = captureCellEdit();
   // The board renders from the EFFECTIVE summary: the public state, or
   // — while I am drafting a turn on a GM table — my local draft folded
@@ -1911,10 +2184,21 @@ function render() {
     const all = piecesAt(componentId, cell);
     return marked.size === 0 ? all : all.filter((p) => !marked.has(p.id));
   };
-  const view = { piecesAt: viewPiecesAt, ghostsAt, removedAt, seats: vs.seats, markers: vs.markers };
+  const ranks = arrivalRanks();
+  const view = {
+    piecesAt: viewPiecesAt, ghostsAt, removedAt, seats: vs.seats, markers: vs.markers,
+    arrivalRank: (piece) => ranks.get(piece.id),
+  };
   const env = {
     isPicked,
     anyPicked: () => pickedUp !== null,
+    // The setup's surface declaration (the mat): its canvas colour
+    // and image, snapshotted into the summary at creation. The
+    // board builder resolves them ahead of any legacy board colour
+    // (render.js's canvasColorOf / canvasImageOf); both are simply
+    // undefined on a table whose setup declares neither.
+    canvasColor: summary.canvasColor,
+    canvasImage: summary.canvasImage,
     // A tap landed on a piece sitting inside a drop target while another
     // piece was in hand: the builders routed it to that target's drop
     // handler — complete the drop with the in-hand piece. The drop event
@@ -1922,10 +2206,21 @@ function render() {
     // grid, exactly like a tap on the target's own empty area.
     completeTapDrop: (onDrop) => {
       if (!pickedUp) return false;
+      // A target whose handler refuses this drag (a foreign supply —
+      // see env.supplyDrop) does not complete the drop: the tap falls
+      // through to the tapped element's own behaviour, and no movement
+      // is recorded.
+      if (typeof onDrop.canDrop === 'function' && !onDrop.canDrop(pickedUp)) return false;
       const drag = pickedUp;
       pickedUp = null;
       act(() => onDrop(drag, null));
       return true;
+    },
+    dragStarted: (drag) => {
+      activeDrag = drag;
+    },
+    dragEnded: () => {
+      activeDrag = null;
     },
     togglePick: (drag) => {
       pickedUp = isPicked(drag) ? null : drag;
@@ -1940,36 +2235,93 @@ function render() {
     // is the piece's own origin (the return it always was), otherwise
     // piece_removed with `toSupply` naming this pool. Dropping a pool's
     // own template back onto itself is a no-op (the drag just cancels).
-    supplyDrop: (supply) => (drag) => {
-      if (drag.kind === 'spawn') {
-        if (drag.supplyId === supply.id) return;
-        routeAction('piece_spawned', {
-          fromSupply: drag.supplyId,
-          to: { component: supply.id },
-        });
-        return;
-      }
-      if (drag.kind !== 'piece') return;
-      const piece = effectiveSummary().pieces[drag.pieceId];
-      if (!piece) return;
-      if (piece.fromSupply === supply.id) {
-        routeAction('piece_removed', { pieceId: piece.id });
-      } else {
-        routeAction('piece_removed', { pieceId: piece.id, toSupply: supply.id });
-      }
+    // The handler carries a `canDrop` predicate judged by the engine's
+    // own supply-membership rule (shared/engine.js supplyAccepts): a
+    // supply only ever accepts its OWN declared piece kind, so while a
+    // foreign token is in hand this supply is not a drop target at
+    // all — no highlight, no drop, no tap-drop (addDropTarget and
+    // completeTapDrop consult the predicate). The engine's fold
+    // refuses the same movements as a backstop.
+    supplyDrop: (supply) => {
+      const onDrop = (drag) => {
+        if (drag.kind === 'spawn') {
+          if (drag.supplyId === supply.id) return;
+          routeAction('piece_spawned', {
+            fromSupply: drag.supplyId,
+            to: { component: supply.id },
+          });
+          return;
+        }
+        if (drag.kind !== 'piece') return;
+        const piece = effectiveSummary().pieces[drag.pieceId];
+        if (!piece) return;
+        if (piece.fromSupply === supply.id) {
+          routeAction('piece_removed', { pieceId: piece.id });
+        } else {
+          routeAction('piece_removed', { pieceId: piece.id, toSupply: supply.id });
+        }
+      };
+      onDrop.canDrop = (drag) => {
+        if (!drag) return false;
+        if (drag.kind === 'spawn') {
+          if (drag.supplyId === supply.id) return true; // self-drop: a no-op cancel
+          const source = components.find((c) => c.id === drag.supplyId);
+          if (!source || source.kind !== 'supply') return false;
+          const proto = Array.isArray(source.pieces)
+            ? source.pieces[source.pieces.length - 1]
+            : source.piece;
+          return supplyAccepts(supply, proto, source.id);
+        }
+        if (drag.kind === 'piece') {
+          const piece = effectiveSummary().pieces[drag.pieceId];
+          if (!piece) return false;
+          return supplyAccepts(supply, piece, piece.fromSupply || null);
+        }
+        return false;
+      };
+      // Declared for the tap wiring, like zoneDrop/gridDrop (a
+      // located piece never stands IN a supply, so the selected-piece
+      // fallback's already-here check simply never trips on it).
+      onDrop.target = { component: supply.id };
+      return onDrop;
     },
-    gridDrop: (comp, idx) => (drag) => completeMove(drag, { component: comp.id, cell: idx }),
-    zoneDrop: (comp, zone) => (drag, e) => {
-      let to = { component: comp.id };
-      if (e) {
-        const rect = zone.getBoundingClientRect();
-        to = {
-          component: comp.id,
-          x: Math.round(((e.clientX - rect.left) / rect.width) * 100) / 100,
-          y: Math.round(((e.clientY - rect.top) / rect.height) * 100) / 100,
-        };
-      }
-      return completeMove(drag, to);
+    gridDrop: (comp, idx) => {
+      const onDrop = (drag) => completeMove(drag, { component: comp.id, cell: idx });
+      // Where this handler lands a piece, declared for the tap
+      // wiring (addDropTarget's selected-piece fallback leaves a
+      // piece already standing in its target alone).
+      onDrop.target = { component: comp.id, cell: idx };
+      return onDrop;
+    },
+    zoneDrop: (comp, zone) => {
+      const onDrop = (drag, e) => {
+        let to = { component: comp.id };
+        // A BARE zone is one cell of a printed grid (declared display:
+        // no chrome of its own, the board's background art shows
+        // through). A spot inside a single cell is meaningless — the
+        // piece dropped there fills the cell — so a drop onto a bare
+        // zone lands POSITION-LESS, exactly like a tap-drop, and the
+        // piece arranges in the zone's flow grid (a square tile fills
+        // the cell exactly). Recording the pointer's within-cell
+        // fractions instead left the tile rendered at that offset,
+        // straddling the printed grid lines (Tyler's live Railroad Ink
+        // playtest, 17 Dec 2026). Every other zone keeps the fractional
+        // free positioning a drop has always carried — dealt cards and
+        // nobles are spread by chosen spots, and pools read where a
+        // token was put down. Declared, never inferred: only a zone
+        // whose setup declares `bare: true` snaps.
+        if (e && comp.bare !== true) {
+          const rect = zone.getBoundingClientRect();
+          to = {
+            component: comp.id,
+            x: Math.round(((e.clientX - rect.left) / rect.width) * 100) / 100,
+            y: Math.round(((e.clientY - rect.top) / rect.height) * 100) / 100,
+          };
+        }
+        return completeMove(drag, to);
+      };
+      onDrop.target = { component: comp.id };
+      return onDrop;
     },
     claimSeat: (seat) => act(() => sendAction('seat_claimed', { seat: seat.id, username })),
     counterDelta: (counter, delta) =>
@@ -1980,6 +2332,13 @@ function render() {
     // is part of the turn you submit for approval.
     scorecardCellSet: (comp, row, seat, text) =>
       act(() => routeAction('scorecard_cell_set', { scorecardId: comp.id, row, seat, text })),
+    // The scorecard fold: the viewer's remembered tap wins; an
+    // untouched card starts by the width default (folded on phones).
+    scorecardOpen: (comp) => {
+      const tapped = scorecardFoldOpen.get(comp.id);
+      return tapped !== undefined ? tapped : scorecardDefaultOpen();
+    },
+    scorecardFoldToggled: (comp, open) => { scorecardFoldOpen.set(comp.id, open); },
     rollDice: (comp) => {
       // Rolling is always the server's — the client can never choose
       // a face — but WHERE the result lands depends on the table. On
@@ -1990,22 +2349,21 @@ function render() {
       // submitted, so the roll SEALS (sealedDraftRoll above): the
       // server records the faces, the draft folds them in by
       // reference, and the other players learn the result only when
-      // the approved turn plays back for them.
-      act(async () => {
-        if (!username) throw new Error('pick a username first');
-        if (draftMode()) {
-          await sealedDraftRoll(comp);
-          return;
-        }
-        await settleOptimistic();
-        const res = await api('POST', `/api/tables/${tableId}/roll`, {
-          actor: username,
-          zone: comp.id,
-          idempotencyKey: idemKey(),
-        });
-        await animateDiceTumble((res.rolls || []).map((r) => r.pieceId));
-      });
+      // the approved turn plays back for them. rollZoneDice (above)
+      // is that whole path; the tray's reroll button and a tray die's
+      // toolbar reroll ride it too.
+      rollZoneDice(comp);
     },
+    // The piece toolbar's wiring (render.js draws it; the capability
+    // computation and the actions live here with the table state).
+    rollAllowed: (comp) => rollAllowedFor(comp),
+    pieceActions: (piece) => pieceActionsFor(piece),
+    selectedPieceId: () => selectedPieceId,
+    togglePieceSelection: (piece) => {
+      selectedPieceId = selectedPieceId === piece.id ? null : piece.id;
+      render();
+    },
+    runPieceAction: (piece, actionId) => runPieceAction(piece, actionId),
     approve: (p) => act(() => approvePending(p.id)),
     reject: (p) => act(() => rejectPending(p.id)),
     // Board viewports: render.js draws the surface and controls from this
@@ -2036,11 +2394,61 @@ function render() {
     suppliesEl.appendChild(supplyRowEl(supply, env, view.seats));
   }
 
+  // --- Canvas split views ---------------------------------------------------
+  // When the table's setup declared canvas views + a split (the
+  // summary carries the snapshot), the FIRST board renders as panes —
+  // one camera per pane over the same board scene — instead of the
+  // single canvas. No declaration: splitBoard stays null and every
+  // board renders exactly as it always has.
+  const splitDecl = splitDeclarationOf(summary);
+  const splitBoard = splitDecl && boards.length > 0 ? boards[0] : null;
+  if (splitBoard) {
+    const key = `${tableId}|${JSON.stringify(splitDecl)}`;
+    if (!splitPanes || splitPanesKey !== key) {
+      splitPanes = createSplitPanes({
+        views: splitDecl.views,
+        split: splitDecl.split,
+        getSeats: () => summary.seats || [],
+        username,
+        storage: localStorage,
+        setupId: summary.setupId,
+        surfaceColor: canvasColorOf(summary.canvasColor, splitBoard),
+        // The live table carries the Layout override (Auto /
+        // Stacked / Side by side) over its panes; the editor and
+        // gallery render the same module without it.
+        arrangementControl: true,
+      });
+      splitPanesKey = key;
+    }
+  } else if (splitPanes) {
+    splitPanes = null;
+    splitPanesKey = null;
+  }
+
   // --- Board components (boards, then unplaced grids and free zones) --------
   const compEl = $('#components');
   compEl.innerHTML = '';
+  // The area around the canvas is the canvas COLOUR (the setup's
+  // declaration first, the first board's legacy colour under it —
+  // render.js's canvasColorOf): the board column behind the
+  // viewport / panes reads as the same table surface, never as
+  // page showing through. The canvas IMAGE never paints here — it
+  // covers the canvas itself; the colour frames it. A board-less
+  // table with a setup colour declared still paints it (the colour
+  // is the setup's, not the board's); with neither board nor
+  // colour, the page's own background stays.
+  compEl.style.background = boards.length > 0
+    ? canvasColorOf(summary.canvasColor, boards[0])
+    : (typeof summary.canvasColor === 'string' && summary.canvasColor
+      ? summary.canvasColor
+      : '');
   for (const b of boards) {
-    compEl.appendChild(boardComponentEl(b, components, view, env));
+    if (splitBoard && b === splitBoard) {
+      compEl.appendChild(splitPanes.build((cameraEnv) =>
+        boardComponentEl(b, components, view, { ...env, ...cameraEnv })));
+    } else {
+      compEl.appendChild(boardComponentEl(b, components, view, env));
+    }
   }
   for (const comp of components) {
     if (comp.kind === 'board' || onBoard.has(comp.id)) continue;
@@ -2055,18 +2463,23 @@ function render() {
     }
   }
   // Mount pass: now the viewports are in the document and measurable —
-  // fit each board on first sight and wire its zoom/pan gestures.
+  // fit each board on first sight and wire its zoom/pan gestures. A
+  // split board's pane viewports belong to the pane set's cameras,
+  // not the board environment — the two never wire the same element.
   const viewports = [...compEl.querySelectorAll('.board-viewport')];
   for (const vp of viewports) {
+    if (splitBoard && vp.closest('.split-pane')) continue;
     const board = boards.find((b) => b.id === vp.dataset.boardId);
     const surface = vp.querySelector('.board-surface');
     if (board && surface) boardEnv.mount(vp, surface, board);
   }
-  // The canvas furniture moves into the (first) viewport: the legend
-  // strip overlays its top-left, the action cluster floats with the
-  // zoom controls at its bottom-right. With no viewport the legend
-  // stays in the board column's flow and the cluster stays hidden —
-  // the sheet's copies of the actions are the home then.
+  if (splitBoard && splitPanes) splitPanes.mountAll();
+  // The legend strip moves into the (first) viewport, overlaying its
+  // top-left. The action cluster stays in its shell home above the
+  // chat bar — this pass only wakes it when the table has a canvas.
+  // With no viewport the legend stays in the board column's flow and
+  // the cluster stays hidden — the sheet's copies of the actions are
+  // the home then.
   const firstViewport = viewports[0] || null;
   if (firstViewport) {
     if (!legendEl.hidden) {
@@ -2074,7 +2487,6 @@ function render() {
       firstViewport.appendChild(legendEl);
     }
     clusterEl.hidden = false;
-    firstViewport.appendChild(clusterEl);
   } else {
     legendEl.classList.remove('on-canvas');
     const boardColumn = $('#components').parentElement;
@@ -2110,7 +2522,7 @@ function render() {
   $('#end-turn').disabled =
     (inDraftMode && !(draft && draft.actions.length > 0)) || phaseBlocksSubmit;
   const hasDraft = !!(draft && draft.actions.length > 0);
-  // The floating cluster is the actions' one clear home when the
+  // The action bar is the actions' one clear home when the
   // table has a canvas; the sheet's copies hide then (they stay the
   // home for board-less tables). The cluster buttons mirror the
   // sheet copies' state exactly — same label, same disabled rules,
@@ -2150,6 +2562,24 @@ function render() {
   for (const seat of vs.seats) {
     seatsEl.appendChild(seatRowEl(seat, env));
   }
+
+  // --- Start (the declared lifecycle, 18 Dec 2026) ------------------------------
+  // The Start button lives here, in the Table tab's players section
+  // (Tyler's placement). It shows on a GM table that has not started
+  // and not finished: to a seated player as the button itself — one
+  // press declares the table ready-to-start, with whoever is seated
+  // at that moment — and, once pressed, as the waiting note to every
+  // viewer. Started or finished tables, and open tables, never show
+  // it: the lifecycle only moves forward.
+  const startReady = !!summary.readyToStart;
+  const iAmSeatedPlayer =
+    !!username && username !== summary.gmUsername && vs.seats.some((s) => s.username === username);
+  const startBlock = $('#start-block');
+  startBlock.hidden = !(
+    summary.gmMode && !summary.started && !summary.finished && (startReady || iAmSeatedPlayer)
+  );
+  $('#start-game').hidden = startReady || !iAmSeatedPlayer;
+  $('#start-note').hidden = !startReady;
 
   // --- Markers ------------------------------------------------------------------
   $('#markers').innerHTML = markerRowsHtml(vs.markers);

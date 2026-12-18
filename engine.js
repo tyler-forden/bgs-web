@@ -125,20 +125,26 @@ export const EVENT_TYPES = new Set([
   //                      token between them. No pieceId is recorded (there
   //                      is no piece), and spawning from a supply into
   //                      itself is a recorded no-op (drawn and put
-  //                      straight back). Any supply may be a destination —
-  //                      a player's gem pool is the same furniture as the
-  //                      bank's; what a pool-to-pool movement MEANS (a
-  //                      take, a payment) is for the players and the GM.
+  //                      straight back). The destination must be one of
+  //                      the drawn item's OWN supplies (see Supply
+  //                      membership below): a player's gem pool is the
+  //                      same furniture as the bank's, and an Emerald
+  //                      pool accepts Emerald tokens from either — but
+  //                      never an Onyx. What a pool-to-pool movement
+  //                      MEANS (a take, a payment) is for the players
+  //                      and the GM.
   'piece_moved', //     { pieceId, to } — engine records "from" into the action
   'piece_removed', //   { pieceId, toSupply? } — the piece leaves the table;
   //                      engine records "from" into the action. Its stock
   //                      returns to the supply it was spawned from — or,
-  //                      when `toSupply` names another supply, the piece
+  //                      when `toSupply` names another of the piece's OWN
+  //                      supplies (see Supply membership below), the piece
   //                      is absorbed into THAT supply's stock instead and
   //                      the origin keeps the count it lost at spawn: a
-  //                      piece dropped onto a foreign pool joins that
-  //                      pool. `toSupply` naming the piece's own origin
-  //                      is exactly the plain return.
+  //                      gem token dropped onto its colour's player pool
+  //                      joins that pool. A supply that is not the piece's
+  //                      own refuses it. `toSupply` naming the piece's own
+  //                      origin is exactly the plain return.
   'counter_changed', // { counterId, delta } or { counterId, value }
   'marker_set', //      { key, value } — generic key/value table marker; the
   //                      engine stores it and NEVER interprets it
@@ -206,6 +212,23 @@ export const EVENT_TYPES = new Set([
   //                      this seat's column. An ordinary movement: it is
   //                      drafted and approved like any other on GM tables,
   //                      and undoes like any other.
+  'piece_oriented', //  { pieceId, facing, flipped } — a piece's orientation
+  //                      changed: `facing` is its new quarter-turn count
+  //                      (0–3, clockwise) and `flipped` whether it now
+  //                      shows its flipped side. Orientation is CAPABILITY
+  //                      data: a piece only carries a facing because its
+  //                      prototype declared `rotate: true`, and only
+  //                      carries a flipped side because its prototype
+  //                      declared `flip: true` (with an optional
+  //                      `flipImage` asset for that side — absent one, the
+  //                      renderer mirrors the base art). The fold refuses
+  //                      to change a facing the piece never declared, or
+  //                      flip a piece with no flipped side — the same
+  //                      declaration-enforced pattern as a zone's
+  //                      `roll: false`. What a facing MEANS (a tile's edge
+  //                      pattern under rotation) is for the players and
+  //                      the GM, who read `facing`/`flipped` straight off
+  //                      the piece in state.
 ]);
 
 const COMPONENT_KINDS = new Set(['board', 'grid', 'zone', 'supply', 'counter', 'scorecard', 'readout', 'frame']);
@@ -223,21 +246,104 @@ export const SEAT_GATED_TYPES = new Set([
   'piece_spawned',
   'piece_moved',
   'piece_removed',
+  'piece_oriented',
   'counter_changed',
   'zone_privacy_set',
 ]);
+
+// Canvas views + the split layout (18 Dec 2026): a setup may declare
+// named rectangular VIEWS of its board ({ id, name, rect, seat? } — a
+// view bound to a seat is a PLAYER view) and a SPLIT ({ clip, panes }
+// — each pane bound to one canvas view or a list of them). Pure
+// rendering data for the client (web/splitview.js): the engine stores
+// the declarations and serves them back on state reads, and never
+// acts on them. They are snapshotted into the table config at
+// creation (createRuntime reads them off the setup), exactly like the
+// brief — editing a setup afterwards reaches new tables only. The
+// normalisers are lenient (a malformed declaration degrades to no
+// split at all, never a broken table); validateSetup is the strict
+// pass that refuses a malformed declaration at creation time.
+function normaliseViews(views) {
+  if (!Array.isArray(views) || views.length === 0) return null;
+  const out = [];
+  const seen = new Set();
+  for (const v of views) {
+    if (!v || typeof v.id !== 'string' || !v.id || seen.has(v.id)) return null;
+    const r = v.rect;
+    if (!r || ![r.x, r.y, r.w, r.h].every((n) => typeof n === 'number' && Number.isFinite(n)) ||
+      !(r.w > 0) || !(r.h > 0)) return null;
+    seen.add(v.id);
+    out.push({
+      id: v.id,
+      name: typeof v.name === 'string' && v.name ? v.name : v.id,
+      rect: { x: r.x, y: r.y, w: r.w, h: r.h },
+      ...(typeof v.seat === 'string' && v.seat ? { seat: v.seat } : {}),
+    });
+  }
+  return out;
+}
+
+function normaliseSplit(split, views) {
+  if (!split || typeof split !== 'object' || !views) return null;
+  if (!Array.isArray(split.panes) || split.panes.length === 0) return null;
+  const ids = new Set(views.map((v) => v.id));
+  const panes = [];
+  for (const p of split.panes) {
+    if (!p || !Array.isArray(p.views) || p.views.length === 0) return null;
+    if (!p.views.every((id) => ids.has(id))) return null;
+    // A pane may declare a SHARE — its relative size in the layout
+    // (web/splitview.js honours it; undeclared panes keep the
+    // stylesheet's default proportions). Rendering data like the
+    // rest of the declaration: carried only when a valid positive
+    // number, dropped otherwise (validateSetup is the strict pass).
+    const share = typeof p.share === 'number' && Number.isFinite(p.share) && p.share > 0
+      ? p.share : null;
+    panes.push({ views: [...p.views], ...(share != null ? { share } : {}) });
+  }
+  return { clip: split.clip === 'free' ? 'free' : 'hard', panes };
+}
 
 // Table configuration, chosen at creation and held on the runtime — it is
 // NOT part of the game state and no movement can change it. `gm` tables are
 // GM-run; `gmUsername` names the approver; `brief` is the free-text rules
 // context (which game, house rules, GM duties) served back on state reads.
 function normaliseConfig(config) {
-  if (!config || !config.gm) return { gm: false, gmUsername: null, brief: null };
-  return {
-    gm: true,
-    gmUsername: config.gmUsername || null,
-    brief: typeof config.brief === 'string' && config.brief ? config.brief : null,
-  };
+  const base = !config || !config.gm
+    ? { gm: false, gmUsername: null, brief: null }
+    : {
+        gm: true,
+        gmUsername: config.gmUsername || null,
+        brief: typeof config.brief === 'string' && config.brief ? config.brief : null,
+      };
+  // Views/split ride along only when declared and well-formed — a
+  // table without them keeps the exact config shape it always had.
+  const views = config ? normaliseViews(config.views) : null;
+  if (views) {
+    base.views = views;
+    const split = normaliseSplit(config.split, views);
+    if (split) base.split = split;
+  }
+  // The canvas colour rides the same way: only a declared
+  // (non-empty string) colour snapshots into the config, so a table
+  // whose setup declares none keeps the exact config shape — and
+  // state read — it always had. The renderer resolves it ahead of
+  // any legacy board `color` (see render.js's canvasColorOf).
+  if (config && typeof config.canvasColor === 'string' && config.canvasColor) {
+    base.canvasColor = config.canvasColor;
+  }
+  // The canvas image rides with the colour, under the same rule
+  // (a string within the storage cap; validateSetup is strict).
+  if (config && typeof config.canvasImage === 'string' && config.canvasImage &&
+    config.canvasImage.length <= 700000) {
+    base.canvasImage = config.canvasImage;
+  }
+  // A PREVIEW table (the setup editor's play mode, item 3c chunk 3):
+  // created from an editor draft so its owner can see the draft in
+  // action. The flag is config, not state — no movement can set or
+  // clear it — and it rides only when true, so an ordinary table
+  // keeps the exact config shape it always had.
+  if (config && config.preview === true) base.preview = true;
+  return base;
 }
 
 function holdsSeat(state, username) {
@@ -264,6 +370,91 @@ export function validateSetup(setup) {
         if (seen.has(s.id)) errors.push(`duplicate seat id "${s.id}"`);
         seen.add(s.id);
       }
+    }
+  }
+  // Canvas views + split (rendering declarations only — see
+  // normaliseViews): judged strictly here so a malformed declaration
+  // is a creation-time error with a reason, never a silent mis-render.
+  if (setup.views != null) {
+    if (!Array.isArray(setup.views)) {
+      errors.push('"views" must be an array of { id, name, rect, seat? }');
+    } else {
+      const seen = new Set();
+      const seatIds = new Set((Array.isArray(setup.seats) ? setup.seats : []).map((s) => s && s.id));
+      for (const v of setup.views) {
+        if (!v || !v.id) {
+          errors.push('every view needs an "id"');
+          continue;
+        }
+        if (seen.has(v.id)) errors.push(`duplicate view id "${v.id}"`);
+        seen.add(v.id);
+        const r = v.rect;
+        if (!r || ![r.x, r.y, r.w, r.h].every((n) => typeof n === 'number' && Number.isFinite(n)) ||
+          !(r.w > 0) || !(r.h > 0)) {
+          errors.push(`view "${v.id}" needs a rect { x, y, w, h } of finite numbers with w and h > 0`);
+        }
+        if (v.seat != null && !seatIds.has(v.seat)) {
+          errors.push(`view "${v.id}" is bound to seat "${v.seat}", which the setup does not declare`);
+        }
+      }
+    }
+  }
+  if (setup.split != null) {
+    const viewIds = new Set((Array.isArray(setup.views) ? setup.views : []).map((v) => v && v.id));
+    if (typeof setup.split !== 'object' || !Array.isArray(setup.split.panes) || setup.split.panes.length === 0) {
+      errors.push('"split" must be { clip?, panes: [{ views: [viewId, ...] }] } with at least one pane');
+    } else {
+      if (setup.split.clip != null && setup.split.clip !== 'hard' && setup.split.clip !== 'free') {
+        errors.push(`split clip ${JSON.stringify(setup.split.clip)} — must be "hard" or "free"`);
+      }
+      setup.split.panes.forEach((p, i) => {
+        if (!p || !Array.isArray(p.views) || p.views.length === 0) {
+          errors.push(`split pane ${i + 1} must bind at least one view`);
+          return;
+        }
+        if (p.share != null &&
+          !(typeof p.share === 'number' && Number.isFinite(p.share) && p.share > 0)) {
+          errors.push(`split pane ${i + 1} share must be a positive number`);
+        }
+        for (const id of p.views) {
+          if (!viewIds.has(id)) {
+            errors.push(`split pane ${i + 1} binds view "${id}", which the setup does not declare`);
+          }
+        }
+      });
+    }
+  }
+  // The canvas colour (18 Dec 2026): a SETUP-level declaration,
+  // `canvasColor` — a CSS colour string the whole table surface
+  // renders in, undeclared = the renderer's cream default. It
+  // began the day as `color` on the board component and moved here
+  // when the board became deletable in the setup editor: a colour
+  // that must survive the board's deletion cannot live on the
+  // board. (A board may still carry a legacy `color` from before
+  // the move — the renderer reads it as a fallback, and its own
+  // validation below still applies; the editor no longer writes
+  // it.) Pure presentation like views/split: judged strictly here,
+  // snapshotted into the table config at creation.
+  if (setup.canvasColor != null) {
+    if (typeof setup.canvasColor !== 'string' || setup.canvasColor === '') {
+      errors.push(`"canvasColor" ${JSON.stringify(setup.canvasColor)} — it must be a non-empty string (a CSS colour for the canvas; undeclared, the canvas is cream)`);
+    }
+  }
+  // The canvas IMAGE (the "mat", same addition): `canvasImage` —
+  // an image painted over the canvas surface itself, ahead of the
+  // colour (the colour still paints the area behind/around the
+  // canvas). A URL or a data URI: the setup editor's upload stores
+  // the file as a data URI inside the setup, so the image persists
+  // with drafts, published overrides and table snapshots with no
+  // asset store to keep in step. The length cap keeps a setup —
+  // which is stored whole in D1 rows — bounded: the editor refuses
+  // uploads over 384 KiB (≈524k of data URI); this cap leaves
+  // headroom over that and still refuses a runaway string.
+  if (setup.canvasImage != null) {
+    if (typeof setup.canvasImage !== 'string' || setup.canvasImage === '') {
+      errors.push(`"canvasImage" must be a non-empty string (an image URL or data URI painted on the canvas; undeclared, the canvas paints its colour)`);
+    } else if (setup.canvasImage.length > 700000) {
+      errors.push(`"canvasImage" is ${setup.canvasImage.length} characters — the cap is 700000 (the editor's upload limit keeps an image well under it)`);
     }
   }
   if (!Array.isArray(setup.events)) {
@@ -332,6 +523,118 @@ export function validateSetup(setup) {
         errors.push(`zone "${comp.id}" declares title ${JSON.stringify(comp.title)} — it must be true or false (false hides the title), or a non-empty string (that text shown on the zone itself)`);
       }
     }
+    // `bare` strips a zone's own chrome: a bare zone renders with no
+    // border and no background of its own and sharp square corners —
+    // a single cell of a grid, say, where the dressing belongs to the
+    // board around it and the cells must read as one continuous
+    // surface. Pure presentation like the declarations above; a
+    // declared pool colour still tints a bare zone (the tint is the
+    // board's dressing, not the zone's chrome), and the drop-target
+    // highlight still lands while a piece is dragged over it.
+    if (comp.bare != null) {
+      if (comp.kind !== 'zone') {
+        errors.push(`component "${comp.id}" declares bare but is a ${comp.kind} — only a zone can render bare`);
+      } else if (typeof comp.bare !== 'boolean') {
+        errors.push(`zone "${comp.id}" declares bare ${JSON.stringify(comp.bare)} — it must be true or false (true renders the zone with no border or background of its own)`);
+      }
+    }
+    // `pad` is a zone's INTERNAL PADDING, in board units: the inset
+    // between the zone's edge and the items the renderer lays out
+    // inside it — the card fans, the vertical stack, the tight card
+    // frame and the flow grid that position-less drops land in.
+    // Undeclared, the renderer uses its built-in default inset;
+    // declared, the value replaces it. Pieces carrying their own
+    // in-zone position are not the padding's business — they keep
+    // their spots exactly. Pure presentation like the declarations
+    // above (Tyler, 18 Dec 2026: the Splendor shop cards should sit
+    // further inside their slots) — the engine stores it verbatim
+    // and never acts on it, but a malformed declaration is a setup
+    // bug worth refusing here rather than mis-rendering silently.
+    if (comp.pad != null) {
+      if (comp.kind !== 'zone') {
+        errors.push(`component "${comp.id}" declares pad but is a ${comp.kind} — only a zone can declare internal padding`);
+      } else if (typeof comp.pad !== 'number' || !Number.isFinite(comp.pad) || comp.pad < 0) {
+        errors.push(`zone "${comp.id}" declares pad ${JSON.stringify(comp.pad)} — it must be a non-negative number (board units of padding between the zone's edge and the items laid out inside it)`);
+      }
+    }
+    // `border` places a zone's border in the render order: "front"
+    // draws the frame line OVER the zone's contents (a piece spilling
+    // across the edge passes under the line), "behind" — and
+    // undeclared, the way zones have always rendered — draws it
+    // under them. Pure presentation like the declarations above; the
+    // renderer alone reads it.
+    if (comp.border != null) {
+      if (comp.kind !== 'zone') {
+        errors.push(`component "${comp.id}" declares border but is a ${comp.kind} — only a zone can place its border`);
+      } else if (comp.border !== 'front' && comp.border !== 'behind') {
+        errors.push(`zone "${comp.id}" declares border ${JSON.stringify(comp.border)} — it must be "front" (the border drawn over the contents) or "behind" (under them, the default)`);
+      }
+    }
+    // `contains` is a zone's rendering mode (Tyler, 18 Dec 2026): a
+    // zone is a marked space on the table, and by default it is
+    // GUIDANCE — it shows where items go, and an item placed in it
+    // paints over the zone and may spill past its edge whole, the
+    // way a card put down across a printed line shows in full. A
+    // zone declaring `contains: true` opts into the other mode: it
+    // CONTAINS its items — they cannot render outside its box and
+    // are cut at its edge. Pure presentation like the declarations
+    // above; the renderer alone reads it.
+    if (comp.contains != null) {
+      if (comp.kind !== 'zone') {
+        errors.push(`component "${comp.id}" declares contains but is a ${comp.kind} — only a zone can contain its items`);
+      } else if (typeof comp.contains !== 'boolean') {
+        errors.push(`zone "${comp.id}" declares contains ${JSON.stringify(comp.contains)} — it must be true or false (true contains the items inside the zone's box; undeclared, the zone is guidance and items may render past its edge)`);
+      }
+    }
+    // `color` on a BOARD is the canvas colour (Tyler, 18 Dec 2026):
+    // the colour the board's surface — and everything behind the
+    // canvas — is painted in. A CSS colour string; undeclared, the
+    // renderer paints its cream default. Pure presentation
+    // like the declarations above: the engine stores it verbatim
+    // and never acts on it, but a malformed declaration is a setup
+    // bug worth refusing here rather than mis-rendering silently.
+    // (Other kinds declare `color` for their own dressing — pieces,
+    // zones, frames — and those stay unjudged here, as they have
+    // always been.)
+    if (comp.kind === 'board' && comp.color != null) {
+      if (typeof comp.color !== 'string' || comp.color === '') {
+        errors.push(`board "${comp.id}" declares color ${JSON.stringify(comp.color)} — it must be a non-empty string (a CSS colour for the canvas; undeclared, the canvas is cream)`);
+      }
+    }
+    // `background` is a FRAME's printed board art: an image drawn
+    // inside the frame at a declared rect (`x`/`y`/`w`/`h` in board
+    // units, relative to the frame's own `at` origin), with the
+    // frame's zones mapped onto it — generate the background, then
+    // map drop zones onto it (Tyler, 17 Dec 2026 — the Railroad Ink
+    // board: grid lines, exits and the central outline are printed in
+    // the art; the cells over them stay bare and invisible). Pure
+    // presentation like the declarations above: the engine stores it
+    // verbatim and never acts on it, but a malformed declaration is a
+    // setup bug worth refusing here. The rect must fit inside the
+    // frame's own rect, so the art can never spill past the frame it
+    // dresses. Alignment under zoom is the renderer's business and
+    // holds by construction: slots and the background alike are laid
+    // out as percentages of the same board geometry, so the one board
+    // transform scales them together (see render.js's frameBackgroundEl).
+    if (comp.background != null) {
+      if (comp.kind !== 'frame') {
+        errors.push(`component "${comp.id}" declares background but is a ${comp.kind} — only a frame can carry background art`);
+      } else if (typeof comp.background !== 'object' || Array.isArray(comp.background)) {
+        errors.push(`frame "${comp.id}" declares background ${JSON.stringify(comp.background)} — it must be an object { image, x, y, w, h } (the art and the rect it covers, in board units relative to the frame)`);
+      } else {
+        const bg = comp.background;
+        if (typeof bg.image !== 'string' || bg.image.length === 0) {
+          errors.push(`frame "${comp.id}" declares background image ${JSON.stringify(bg.image)} — it must be a non-empty string (the art's URL or data URI)`);
+        }
+        const nums = ['x', 'y', 'w', 'h'].every((k) => typeof bg[k] === 'number' && Number.isFinite(bg[k]));
+        if (!nums || !(bg.x >= 0) || !(bg.y >= 0) || !(bg.w > 0) || !(bg.h > 0)) {
+          errors.push(`frame "${comp.id}" declares background rect ${JSON.stringify({ x: bg.x, y: bg.y, w: bg.w, h: bg.h })} — x/y must be finite numbers ≥ 0 and w/h finite numbers > 0 (board units, relative to the frame)`);
+        } else if (comp.at && Number.isFinite(comp.at.w) && Number.isFinite(comp.at.h) &&
+          (bg.x + bg.w > comp.at.w + 1e-9 || bg.y + bg.h > comp.at.h + 1e-9)) {
+          errors.push(`frame "${comp.id}" declares background rect x ${bg.x} y ${bg.y} w ${bg.w} h ${bg.h}, which spills outside the frame's own ${comp.at.w}×${comp.at.h} rect`);
+        }
+      }
+    }
     // `displayName` is the friendly name a component DISPLAYS as, on
     // any kind: the renderer shows it wherever the component's label
     // is shown, while the stored label (and every generated action
@@ -340,6 +643,31 @@ export function validateSetup(setup) {
     if (comp.displayName != null) {
       if (typeof comp.displayName !== 'string' || comp.displayName.length === 0) {
         errors.push(`component "${comp.id}" declares displayName ${JSON.stringify(comp.displayName)} — it must be a non-empty string (the friendly name the component displays as)`);
+      }
+    }
+    // Dice-tray declarations, judged in the same pass: `tray: true`
+    // marks a zone as a DICE TRAY — a canvas component holding dice,
+    // carrying its own roll button on the tray itself, whose dice offer
+    // a per-die reroll through the piece toolbar. `rollBy` tightens WHO
+    // may roll a zone's dice at all (the tray's button, an ordinary
+    // zone's Roll control and per-die rerolls alike): absent or "any"
+    // keeps the sandbox default (anyone), "gm" restricts rolling to
+    // the table's GM, "seated" to players holding a claimed seat. Both
+    // are capability data — the engine enforces them in the roll
+    // operations (rollPermitted) and the client mirrors them for its
+    // controls; neither says anything about any game.
+    if (comp.tray != null) {
+      if (comp.kind !== 'zone') {
+        errors.push(`component "${comp.id}" declares tray but is a ${comp.kind} — only a zone can be a dice tray`);
+      } else if (typeof comp.tray !== 'boolean') {
+        errors.push(`zone "${comp.id}" declares tray ${JSON.stringify(comp.tray)} — it must be true or false`);
+      }
+    }
+    if (comp.rollBy != null) {
+      if (comp.kind !== 'zone') {
+        errors.push(`component "${comp.id}" declares rollBy but is a ${comp.kind} — only a zone can restrict who rolls its dice`);
+      } else if (comp.rollBy !== 'any' && comp.rollBy !== 'gm' && comp.rollBy !== 'seated') {
+        errors.push(`zone "${comp.id}" declares rollBy ${JSON.stringify(comp.rollBy)} — it must be "any", "gm" or "seated"`);
       }
     }
     if (comp.rollsInto == null) continue;
@@ -445,11 +773,80 @@ export function dieFaceLabel(face) {
 }
 
 // A prototype's declared faces, validated: when `faces` is present at
-// all it must be a non-empty array. Returns an error string or null.
+// all it must be a non-empty array. A face is either a primitive (it
+// labels itself — a d6's numbers, a coin's names) or an object naming
+// the face (`label`, falling back to `value`) and optionally declaring
+// its art (`image`) and colour (`color`) — a CUSTOM die is exactly
+// this: named faces with drawn art instead of numbers. A face may
+// appear more than once in the list; duplication IS the weighting (a
+// physical die prints the face twice), and the roll operation picks a
+// list position uniformly, so no other weighting machinery exists.
+// Returns an error string or null.
 function facesError(proto) {
   if (!proto || proto.faces == null) return null;
   if (!Array.isArray(proto.faces) || proto.faces.length === 0) {
     return 'a prototype\'s "faces" must be a non-empty array when declared';
+  }
+  for (const face of proto.faces) {
+    if (face == null) return 'a die face cannot be null';
+    if (typeof face === 'object') {
+      if (face.label == null && face.value == null) {
+        return 'a die face object needs a "label" (or a "value") naming the face';
+      }
+      if (face.image != null && typeof face.image !== 'string') {
+        return 'a die face\'s "image" must be a string (its art asset) when declared';
+      }
+      if (face.color != null && typeof face.color !== 'string') {
+        return 'a die face\'s "color" must be a string when declared';
+      }
+    } else if (typeof face !== 'string' && typeof face !== 'number') {
+      return 'a die face must be a string, a number, or a face object';
+    }
+  }
+  return null;
+}
+
+// A prototype's declared ORIENTATION capabilities, validated: `rotate`
+// and `flip` are booleans when present (the piece toolbar offers what
+// they declare — see piece_oriented), `flipImage` is the flipped
+// side's asset (a string) when present, and a prototype may also seed
+// the starting orientation (`facing` a quarter-turn count 0–3,
+// `flipped` a boolean). Returns an error string or null.
+function orientationError(proto) {
+  if (!proto) return null;
+  if (proto.rotate != null && typeof proto.rotate !== 'boolean') {
+    return 'a prototype\'s "rotate" must be true or false when declared';
+  }
+  if (proto.flip != null && typeof proto.flip !== 'boolean') {
+    return 'a prototype\'s "flip" must be true or false when declared';
+  }
+  if (proto.flipImage != null && typeof proto.flipImage !== 'string') {
+    return 'a prototype\'s "flipImage" must be a string (the flipped side\'s asset) when declared';
+  }
+  if (
+    proto.facing != null &&
+    (!Number.isInteger(proto.facing) || proto.facing < 0 || proto.facing > 3)
+  ) {
+    return 'a prototype\'s "facing" must be a quarter-turn count (0–3) when declared';
+  }
+  if (proto.flipped != null && typeof proto.flipped !== 'boolean') {
+    return 'a prototype\'s "flipped" must be true or false when declared';
+  }
+  return null;
+}
+
+// A prototype's declared SHAPE, validated: absent, a piece renders as
+// the round token pieces have always been; `shape: "square"` declares
+// a square tile instead — sharp corners, its declared art filling the
+// piece edge to edge, sized to the space it sits in (a grid cell, a
+// row's height). Pure presentation, like the orientation declarations
+// above — the engine stores it verbatim and never acts on it — but an
+// unknown shape is a setup bug worth refusing here rather than
+// mis-rendering silently. Returns an error string or null.
+function shapeError(proto) {
+  if (!proto) return null;
+  if (proto.shape != null && proto.shape !== 'square') {
+    return 'a prototype\'s "shape" must be "square" when declared (the only shape a piece can declare)';
   }
   return null;
 }
@@ -538,11 +935,95 @@ function checkLocation(state, loc) {
   return null;
 }
 
+// ---------------------------------------------------------------------------
+// Supply membership — a supply holds ONLY its own declared piece kind
+// ---------------------------------------------------------------------------
+// Declared, never inferred, like every other capability in the engine:
+// a plain supply declares ONE prototype (`piece`); a stack supply
+// declares its whole stack (`pieces`). An item may enter a supply's
+// stock only if it IS one of the supply's own:
+//   - plain supply: the item's prototype is the declared one — same
+//     fields, same values (an Emerald token is not an Onyx token even
+//     though both are "gems": the supply declares the whole prototype,
+//     not just the kind word);
+//   - stack supply: the item is one of the stack's declared prototypes
+//     (by value), or it was dealt from that very stack (its origin —
+//     a dealt card coming back is the stack's own by birth).
+// What an item is NOT judged by: the play state it picked up along the
+// way. A piece's id, origin and location are bookkeeping, and its
+// current die face / orientation are where it happens to sit — none of
+// them are part of its identity, so the comparison strips them (a die
+// showing 5 is still the D6 its supply declares, even though the
+// prototype's declared `face` is only the face it STARTS on).
+// The fold enforces this on every path that puts an item into a supply
+// (a spawn whose destination is a supply; a removal carrying
+// `toSupply`), and the client consults the same predicate to refuse
+// the drop gesture itself — one rule, read from the same declarations,
+// in both places. Returning a piece to the supply it was spawned from
+// (a removal with no `toSupply`, or one naming its origin) is the
+// plain return path and needs no judgement: it is going home.
+
+const PROTO_PLAY_KEYS = new Set(['id', 'fromSupply', 'location', 'face', 'facing', 'flipped']);
+
+function protoValueEqual(a, b) {
+  if (a === b) return true;
+  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  const ka = Object.keys(a);
+  const kb = Object.keys(b);
+  if (ka.length !== kb.length) return false;
+  return ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && protoValueEqual(a[k], b[k]));
+}
+
+// A prototype's (or a live piece's) identity: its declared fields with
+// the play-state and bookkeeping keys stripped (see the note above).
+export function prototypeIdentity(data) {
+  if (!data || typeof data !== 'object') return data;
+  const out = {};
+  for (const [k, v] of Object.entries(data)) {
+    if (!PROTO_PLAY_KEYS.has(k)) out[k] = v;
+  }
+  return out;
+}
+
+// Is `candidate` (a prototype, or a live piece carrying its
+// prototype's fields) the same piece `declared` names?
+export function prototypesMatch(declared, candidate) {
+  if (!declared || !candidate) return false;
+  return protoValueEqual(prototypeIdentity(declared), prototypeIdentity(candidate));
+}
+
+// May the item `proto` (a prototype, or a live piece) enter `supply`'s
+// stock? `originId` is the supply the item was drawn/dealt from, when
+// known — a stack's own dealt pieces may always come back to it.
+export function supplyAccepts(supply, proto, originId = null) {
+  if (!supply || supply.kind !== 'supply' || !proto || typeof proto !== 'object') return false;
+  if (Array.isArray(supply.pieces)) {
+    if (originId && originId === supply.id) return true;
+    return supply.pieces.some((p) => prototypesMatch(p, proto));
+  }
+  if (!supply.piece) return false;
+  return prototypesMatch(supply.piece, proto);
+}
+
 // Applies ONE generic movement to `state` (mutating it). Returns { ok, text? }
 // or { ok: false, error }. May enrich `event.payload` (resolved pieceId,
 // "from" locations) so the stored ledger action is self-contained for the
 // GM's interpretation. This is the only function that changes state.
-export function applyEvent(state, event) {
+//
+// `opts.replay` marks a fold of RECORDED history (stateAtEntry /
+// rebuildFromCheckpoint / replayEntry / foldLog): an action already in a
+// ledger landed under the rules of its time and every later recorded
+// count assumes its recorded outcome, so replay must reproduce it
+// exactly — never refuse it. The supply-membership refusal below is a
+// LIVE-fold rule only: it governs movements being made now (appends,
+// submissions, approvals, drafts), never the reconstruction of movements
+// already made. (17 Dec 2026: the first supply-membership deploy refused
+// on replay too, and every table whose history held a foreign-token
+// absorption — legal when played — threw on ledger reads: HTTP 500,
+// error 1101. See test/supplyreplay.test.js.)
+export function applyEvent(state, event, opts = null) {
+  const replay = !!(opts && opts.replay);
   const type = event.type;
   const payload = event.payload || (event.payload = {});
   const actor = event.actor || 'someone';
@@ -603,7 +1084,7 @@ export function applyEvent(state, event) {
           if (!p || !p.label) {
             return fail(`supply "${c.id}": every prototype in the "pieces" stack needs a "label"`);
           }
-          const ferr = facesError(p);
+          const ferr = facesError(p) || orientationError(p) || shapeError(p);
           if (ferr) return fail(`supply "${c.id}": ${ferr}`);
         }
         if (!c.piece || !c.piece.label) {
@@ -612,7 +1093,7 @@ export function applyEvent(state, event) {
         comp.remaining = c.pieces.length;
       } else {
         if (!c.piece || !c.piece.label) return fail(`supply "${c.id}" needs a "piece" with a "label"`);
-        const ferr = facesError(c.piece);
+        const ferr = facesError(c.piece) || orientationError(c.piece) || shapeError(c.piece);
         if (ferr) return fail(`supply "${c.id}": ${ferr}`);
         // Zero is a legal count: a pool a player fills by play (their
         // own gem pool, say) starts empty and gains stock as items are
@@ -669,17 +1150,30 @@ export function applyEvent(state, event) {
       fromSupply = sup.id;
     } else if (payload.piece && payload.piece.label) {
       proto = payload.piece;
+      // A directly-declared prototype never passed component_added's
+      // validation, so its dice faces and orientation capabilities are
+      // judged here (supply prototypes were judged when their supply
+      // was added, and are not re-judged — a recorded spawn must fold
+      // exactly as it did when it landed).
+      const perr = facesError(proto) || orientationError(proto) || shapeError(proto);
+      if (perr) return fail(perr);
     } else {
       return fail('piece_spawned needs "fromSupply" or a "piece" with a "label"');
     }
     // A spawn whose destination is a SUPPLY creates no piece: the drawn
     // item is absorbed into that supply's stock (pool to pool — see the
     // vocabulary note on piece_spawned). The draw below still happens,
-    // so the source counts down exactly as for an ordinary spawn.
+    // so the source counts down exactly as for an ordinary spawn. The
+    // destination must be one of the item's own supplies (see Supply
+    // membership above): an Emerald pool cannot accept an Onyx token,
+    // however the movement was written.
     const destComp = payload.to && payload.to.component
       ? state.components[payload.to.component]
       : null;
     if (destComp && destComp.kind === 'supply') {
+      if (!replay && !supplyAccepts(destComp, proto, fromSupply)) {
+        return fail(`a ${proto.label} cannot go into supply "${destComp.id}" — it holds ${destComp.piece.label} pieces only`);
+      }
       if (fromSupply) {
         const sup = state.components[fromSupply];
         if (Array.isArray(sup.pieces)) {
@@ -741,6 +1235,20 @@ export function applyEvent(state, event) {
           ? proto.face
           : 0;
     }
+    // Orientation normalisation: a piece whose prototype declares an
+    // orientation capability (`rotate` / `flip` — see piece_oriented)
+    // always carries its orientation in state, seeded from the
+    // prototype's declared start (or upright and unflipped), so the
+    // renderer and the GM read it without guessing. A piece declaring
+    // neither capability carries no orientation fields at all — its
+    // state is exactly what it was before orientation existed.
+    if (proto.rotate === true || proto.flip === true) {
+      piece.facing =
+        Number.isInteger(proto.facing) && proto.facing >= 0 && proto.facing <= 3
+          ? proto.facing
+          : 0;
+      piece.flipped = proto.flipped === true;
+    }
     state.pieces[pieceId] = piece;
     payload.pieceId = pieceId; // enrich: the ledger names the piece it created
     state.eventCount++;
@@ -782,6 +1290,11 @@ export function applyEvent(state, event) {
       if (dest.kind !== 'supply') {
         return fail(`a removed piece can only be absorbed into a supply ("${payload.toSupply}" is a ${dest.kind})`);
       }
+      // The destination must be one of the piece's own supplies (see
+      // Supply membership above): a foreign pool cannot absorb it.
+      if (!replay && !supplyAccepts(dest, piece, piece.fromSupply)) {
+        return fail(`a ${piece.label} cannot go into supply "${dest.id}" — it holds ${dest.piece.label} pieces only`);
+      }
     }
     payload.from = piece.location; // enrich
     if (dest) {
@@ -813,6 +1326,64 @@ export function applyEvent(state, event) {
       text: dest
         ? `${actor} removed ${piece.label} from ${describeLocation(state, payload.from)} into ${displayComponentLabel(state, dest)}`
         : `${actor} removed ${piece.label} from ${describeLocation(state, payload.from)}`,
+    };
+  }
+
+  // --- piece_oriented ---------------------------------------------------------
+  // A piece's orientation changed: the payload names the piece and its
+  // NEW orientation in full (`facing` a quarter-turn count 0–3,
+  // `flipped` a boolean), so the fold is a plain assignment — drafts,
+  // undo and replay need no delta arithmetic. What may change is gated
+  // by the piece's declared capabilities (normalised onto the piece at
+  // spawn): turning requires `rotate: true`, flipping requires
+  // `flip: true`, and a piece declaring neither refuses the movement
+  // outright — the same declaration-enforced pattern as a zone's
+  // `roll: false`. The generated text derives the gesture from the
+  // change itself (a flip, a quarter turn left/right, a half turn), so
+  // the ledger reads as the physical act.
+  if (type === 'piece_oriented') {
+    const piece = state.pieces[payload.pieceId];
+    if (!piece) return fail(`unknown piece "${payload.pieceId}"`);
+    if (!Number.isInteger(payload.facing) || payload.facing < 0 || payload.facing > 3) {
+      return fail('piece_oriented needs a "facing" quarter-turn count (0–3)');
+    }
+    if (typeof payload.flipped !== 'boolean') {
+      return fail('piece_oriented needs a "flipped" boolean');
+    }
+    const canRotate = piece.rotate === true;
+    const canFlip = piece.flip === true;
+    if (!canRotate && !canFlip) {
+      return fail(
+        `${piece.label} declares no orientation actions — its prototype declares neither "rotate" nor "flip", so it cannot be reoriented`
+      );
+    }
+    const oldFacing = Number.isInteger(piece.facing) ? piece.facing : 0;
+    const oldFlipped = piece.flipped === true;
+    if (payload.facing !== oldFacing && !canRotate) {
+      return fail(`${piece.label} cannot be rotated — its prototype does not declare "rotate"`);
+    }
+    if (payload.flipped !== oldFlipped && !canFlip) {
+      return fail(`${piece.label} cannot be flipped — its prototype does not declare "flip"`);
+    }
+    if (payload.facing === oldFacing && payload.flipped === oldFlipped) {
+      return fail(`${piece.label} is already in that orientation — nothing to change`);
+    }
+    piece.facing = payload.facing;
+    piece.flipped = payload.flipped;
+    state.eventCount++;
+    const where = describeLocation(state, piece.location);
+    let verb;
+    if (payload.flipped !== oldFlipped && payload.facing !== oldFacing) {
+      verb = 'flipped and rotated';
+    } else if (payload.flipped !== oldFlipped) {
+      verb = 'flipped';
+    } else {
+      const delta = (payload.facing - oldFacing + 4) % 4;
+      verb = delta === 1 ? 'rotated right' : delta === 3 ? 'rotated left' : 'rotated around';
+    }
+    return {
+      ok: true,
+      text: `${actor} ${verb} ${piece.label} in ${where}`,
     };
   }
 
@@ -1171,7 +1742,16 @@ export function shuffledSetupEvents(events) {
 export function createRuntime(setup, tableId, config) {
   const runtime = {
     setup,
-    config: normaliseConfig(config),
+    // The setup's views/split declarations snapshot into the config
+    // here (an explicit config value, which no caller passes today,
+    // would win) — later edits to the setup reach new tables only.
+    config: normaliseConfig({
+      ...(config || {}),
+      views: config && config.views !== undefined ? config.views : setup.views,
+      split: config && config.split !== undefined ? config.split : setup.split,
+      canvasColor: config && config.canvasColor !== undefined ? config.canvasColor : setup.canvasColor,
+      canvasImage: config && config.canvasImage !== undefined ? config.canvasImage : setup.canvasImage,
+    }),
     state: createEmptyState(setup, tableId),
     entries: [],
     openEntry: null,
@@ -1307,7 +1887,7 @@ function appendAdminAction(runtime, input, key, at) {
 // rejection leaves the note standing, and undoing the note (the GM's
 // alone on a GM table, like every undo there) restores exactly the
 // pre-note state and never touches the pending entry.
-function appendLedgerNote(runtime, { actor, text, signal, at }) {
+export function appendLedgerNote(runtime, { actor, text, signal, at }) {
   const action = {
     seq: runtime.nextActionSeq,
     entrySeq: runtime.entries.length,
@@ -1421,6 +2001,112 @@ export function postChat(runtime, input = {}) {
   runtime.nextActionSeq++;
   if (key) runtime.idem[key] = { chatEntrySeq: entry.seq };
   return { ok: true, seq: action.seq, entrySeq: entry.seq };
+}
+
+// ---------------------------------------------------------------------------
+// The Start press — an API operation (POST /api/tables/:id/start), the
+// front door of the table's declared lifecycle (Tyler, 18 Dec 2026):
+// not started → ready-to-start → in play → finished. Readiness used to
+// be INFERRED (a GM table "started" when its seats filled), which a
+// variable-count game cannot express — a 1–4 player game never knows
+// whether more players are coming. Now a seated player DECLARES it:
+// one press of the Start button writes the `ready_to_start` marker,
+// and the game starts with whoever is seated at that moment — no
+// waiting for seats to fill, no agreement from the other seats. The
+// press is the GM manager's startable signal (shared/gm-manager.js):
+// it replaces the seat-count guess entirely.
+//
+// The press lands as a STANDALONE closed ledger entry holding one
+// marker_set action — the entry mechanics of a ledger note (the open
+// entry is never opened, closed or merged into), so the declaration
+// sits in the history in the order it happened, wakes the long poll
+// through the eventCount bump, and folds/replays like any marker.
+// One press is enough, forever: a second press (any seated player)
+// is a no-op success reporting alreadyReady, and a press after the
+// game has started or finished is refused — the lifecycle only moves
+// forward. Idempotent per idempotencyKey, like every other append.
+export function pressStart(runtime, input = {}) {
+  const key = input.idempotencyKey || null;
+  if (key && runtime.idem[key] && runtime.idem[key].startEntrySeq != null) {
+    const entry = runtime.entries[runtime.idem[key].startEntrySeq];
+    if (entry && entry.actions.length) {
+      return { ok: true, duplicate: true, seq: entry.actions[0].seq, entrySeq: entry.seq };
+    }
+    // The record names an entry that is no longer there (defensive
+    // only — a press entry is ordinary history): fall through fresh.
+  }
+  if (!input.actor) return fail('pressing Start needs an "actor" (a username)');
+  const actor = input.actor;
+  if (!holdsSeat(runtime.state, actor)) {
+    return fail(`"${actor}" holds no seat at this table — claim a seat before pressing Start`);
+  }
+  const markers = runtime.state.markers || {};
+  if (markers.winner != null) return fail('the game has finished — there is nothing to start');
+  if (gameEverStarted(runtime.entries)) return fail('the game has already started');
+  if (markers.ready_to_start != null) {
+    // Already declared: find the press in the ledger and report it —
+    // a second press changes nothing and appends nothing.
+    for (const e of runtime.entries) {
+      for (const a of e.actions || []) {
+        if (a.type === 'marker_set' && a.payload && a.payload.key === 'ready_to_start' && a.payload.value != null) {
+          return { ok: true, alreadyReady: true, seq: a.seq, entrySeq: e.seq };
+        }
+      }
+    }
+    return { ok: true, alreadyReady: true, seq: null, entrySeq: null };
+  }
+  const at = input.at || Date.now();
+  const action = {
+    seq: runtime.nextActionSeq,
+    entrySeq: runtime.entries.length,
+    id: key || `evt-${runtime.nextActionSeq}`,
+    key,
+    type: 'marker_set',
+    actor,
+    payload: { key: 'ready_to_start', value: true },
+    at,
+  };
+  const draft = structuredClone(runtime.state);
+  const res = applyEvent(draft, action);
+  if (!res.ok) return { ok: false, error: res.error };
+  action.text = `${actor} pressed Start — the game is ready to begin`;
+  const entry = {
+    seq: runtime.entries.length,
+    actor,
+    ...openSnapshot(runtime, runtime.entries.length),
+    actions: [action],
+    openedAt: at,
+    closedAt: at,
+    closedBy: actor,
+    open: false,
+  };
+  runtime.entries.push(entry);
+  runtime.state = draft;
+  runtime.nextActionSeq++;
+  if (key) runtime.idem[key] = { startEntrySeq: entry.seq };
+  return { ok: true, seq: action.seq, entrySeq: entry.seq };
+}
+
+// Whether a game start has EVER been recorded in a ledger: a
+// marker_set of current_turn or awaiting to a non-null value. This is
+// the "in play" half of the declared lifecycle — once true it stays
+// true, even when the game-ending ruling clears current_turn again
+// (the exact regression the stamp backfill once caused by reading
+// "started" as "a turn marker is set right now"). The GM manager
+// holds the same derivation for its own inputs
+// (gameStartedFromEntries in shared/gm-manager.js); the engine keeps
+// its own copy because this module is served to browsers verbatim and
+// imports nothing.
+export function gameEverStarted(entries) {
+  for (const e of entries || []) {
+    for (const a of (e && e.actions) || []) {
+      if (a.type !== 'marker_set' || !a.payload) continue;
+      if ((a.payload.key === 'current_turn' || a.payload.key === 'awaiting') && a.payload.value != null) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -1541,14 +2227,43 @@ function appendRoll(runtime, { actor, zone, rolls, key, at }) {
   };
 }
 
-// POST /api/tables/:id/roll — body { actor, zone, idempotencyKey }.
+// May `actor` roll the dice in zone `comp` at all? A zone may declare
+// `rollBy` to tighten the sandbox default: "any" (or no declaration)
+// lets anyone roll; "gm" restricts rolling to the table's GM (on an
+// open table there is no GM, so nobody qualifies — the declaration
+// only makes sense on a GM-run table); "seated" restricts rolling to
+// players holding a claimed seat. Returns an error string, or null
+// when the roll may proceed. Both roll operations enforce it, and the
+// client mirrors it to decide whose controls to draw.
+export function rollPermittedError(runtime, comp, actor) {
+  if (!comp || comp.rollBy == null || comp.rollBy === 'any') return null;
+  if (comp.rollBy === 'gm') {
+    const gm = runtime.config && runtime.config.gm ? runtime.config.gmUsername : null;
+    if (!gm || actor !== gm) {
+      return `dice in ${displayComponentLabel(runtime.state, comp)} may only be rolled by the GM — the zone declares rollBy: "gm"`;
+    }
+    return null;
+  }
+  if (comp.rollBy === 'seated') {
+    if (!holdsSeat(runtime.state, actor)) {
+      return `dice in ${displayComponentLabel(runtime.state, comp)} may only be rolled by a seated player — the zone declares rollBy: "seated"`;
+    }
+    return null;
+  }
+  return null;
+}
+
+// POST /api/tables/:id/roll — body { actor, zone, pieceIds?, idempotencyKey }.
 // Rolls every die currently in the named zone, PUBLICLY: the outcome
-// lands in the ledger at once. This is the roll for open tables and
-// for the GM's own rolls; a PLAYER's roll on a GM-run table seals
-// instead (sealRoll) — the routes branch on rollIsSealed, and this
-// operation refuses that case outright so no caller can make a
-// player's GM-table roll public by mistake. A zone with no dice is
-// refused cleanly; dice outside the zone are never touched.
+// lands in the ledger at once. When `pieceIds` names a subset, only
+// those dice roll (the per-die reroll from a dice tray's toolbar —
+// the named dice must be dice standing in the zone). This is the roll
+// for open tables and for the GM's own rolls; a PLAYER's roll on a
+// GM-run table seals instead (sealRoll) — the routes branch on
+// rollIsSealed, and this operation refuses that case outright so no
+// caller can make a player's GM-table roll public by mistake. A zone
+// with no dice is refused cleanly; dice outside the zone are never
+// touched.
 export function rollDiceInZone(runtime, input = {}) {
   const key = input.idempotencyKey || null;
   if (key && runtime.idem[key]) {
@@ -1592,9 +2307,39 @@ export function rollDiceInZone(runtime, input = {}) {
   if (comp.roll === false) {
     return fail(`dice cannot be rolled in ${displayComponentLabel(runtime.state, comp)} — the zone declares roll: false, so it offers no roll`);
   }
-  const dice = Object.values(runtime.state.pieces).filter(
+  const byErr = rollPermittedError(runtime, comp, input.actor);
+  if (byErr) return fail(byErr);
+  let dice = Object.values(runtime.state.pieces).filter(
     (p) => p.location && p.location.component === input.zone && isDiePiece(p)
   );
+  if (input.pieceIds != null) {
+    // A subset roll (a tray die's reroll): the named dice, each once,
+    // each a die standing in the zone — the same naming discipline as
+    // a sealed roll, judged against the CURRENT state because a
+    // public roll has no draft to name dice from.
+    if (!Array.isArray(input.pieceIds) || input.pieceIds.length === 0) {
+      return fail('a subset roll needs a non-empty "pieceIds" list naming the dice to roll');
+    }
+    const inZone = new Map(dice.map((p) => [p.id, p]));
+    const seen = new Set();
+    const named = [];
+    for (const id of input.pieceIds) {
+      if (typeof id !== 'string' || seen.has(id)) {
+        return fail('a subset roll names each die once — the dice ids must be distinct strings');
+      }
+      seen.add(id);
+      const piece = inZone.get(id);
+      if (!piece) {
+        return fail(
+          runtime.state.pieces[id]
+            ? `die "${id}" is not in ${displayComponentLabel(runtime.state, comp)} — a subset roll only rolls the dice standing in the zone`
+            : `unknown piece "${id}"`
+        );
+      }
+      named.push(piece);
+    }
+    dice = named;
+  }
   if (dice.length === 0) {
     return fail(`no dice in ${displayComponentLabel(runtime.state, comp)} to roll`);
   }
@@ -1678,6 +2423,8 @@ export function sealRoll(runtime, input = {}) {
   if (comp.roll === false) {
     return fail(`dice cannot be rolled in ${displayComponentLabel(runtime.state, comp)} — the zone declares roll: false, so it offers no roll`);
   }
+  const byErr = rollPermittedError(runtime, comp, input.actor);
+  if (byErr) return fail(byErr);
   let ids = input.pieceIds;
   if (ids == null) {
     ids = Object.values(runtime.state.pieces)
@@ -1810,7 +2557,13 @@ function appendPendingAction(runtime, input, key, at) {
 // Returns { ok, seq (global action seq), entrySeq, duplicate } — or
 // { ok:false, error }. A repeated idempotencyKey returns the original
 // result without re-applying.
-export function appendAction(runtime, input) {
+// Appends one action to the runtime's open entry (opening one if
+// needed), folding it onto a clone of the current state first so a
+// refused action leaves the runtime untouched. `opts` forwards to
+// applyEvent — only foldLog passes { replay: true }, when it re-appends
+// a RECORDED ledger being imported/verified; every live caller omits it
+// and gets the live rules, supply membership included.
+export function appendAction(runtime, input, opts = null) {
   const key = input.idempotencyKey || null;
   if (key && runtime.idem[key]) {
     const rec = runtime.idem[key];
@@ -1890,7 +2643,7 @@ export function appendAction(runtime, input) {
     at,
   };
   const draft = structuredClone(runtime.state);
-  const res = applyEvent(draft, action);
+  const res = applyEvent(draft, action, opts);
   if (!res.ok) {
     if (openedNew) {
       runtime.entries.pop();
@@ -2766,6 +3519,107 @@ export function gmRule(runtime, input = {}) {
   return { ok: true, duplicate: false, ...rec, state: summarize(runtime, input.actor) };
 }
 
+// gmBatch — the GM's INITIATIVE write (API operation, POST /gm-batch).
+// gmRule rules on pending turns; this is its sibling for the actions a
+// GM takes on its own initiative when no ruling is being made —
+// opening a phase, dealing a round, a reset done outside a ruling.
+// Before this operation the only verb for those was one `act`
+// (POST /events) per action, so a sixteen-piece deal was sixteen
+// round-trips landing seconds apart while the players watched the
+// table change one piece at a time (measured live, 18 Dec 2026: ~5s
+// per piece on a four-player Railroad Ink deal — the GM's prompt said
+// to batch, but no batch path existed for initiative actions).
+// One batch applies the whole list atomically, in the same spirit as
+// gmRule: validated up front, run over a full runtime snapshot (any
+// failure restores the table EXACTLY and the error says which action
+// failed), STALE-GUARDED by baseEventCount, IDEMPOTENT per
+// idempotencyKey. The ledger it produces is built from the same
+// operations the step-by-step flow used — appendAction for each
+// movement, the optional closing say, endTurn — so the entry reads
+// exactly as the GM's acts always have, only folded in one instant.
+// Rolls stay with the roll operation and chat with the chat operation
+// (appendAction refuses both types), as everywhere else.
+export function gmBatch(runtime, input = {}) {
+  const key = input.idempotencyKey || null;
+  if (key && runtime.idem[key] && runtime.idem[key].gmBatch) {
+    const rec = runtime.idem[key].gmBatch;
+    return { ok: true, duplicate: true, ...rec, state: summarize(runtime, input.actor || null) };
+  }
+  const cfg = runtime.config;
+  if (!cfg || !cfg.gm) return fail('this table is not GM-run — initiative batches are a GM operation');
+  if (!input.actor) return fail('an initiative batch needs the GM\'s username as "actor"');
+  if (input.actor !== cfg.gmUsername) {
+    return fail(`only the GM (${cfg.gmUsername}) can write initiative batches at this table`);
+  }
+  if (!Number.isInteger(input.baseEventCount)) {
+    return fail('an initiative batch needs "baseEventCount" — the eventCount from the GM context read it was planned against');
+  }
+  if (input.baseEventCount !== runtime.state.eventCount) {
+    return fail(
+      `the table has moved on since the context this batch was based on ` +
+        `(eventCount ${input.baseEventCount} → ${runtime.state.eventCount}) — re-read the GM context and re-plan`
+    );
+  }
+  const actions = input.actions == null ? [] : input.actions;
+  if (!Array.isArray(actions) || actions.length === 0) {
+    return fail('an initiative batch needs a non-empty "actions" list of movements');
+  }
+  for (const a of actions) {
+    if (!a || !EVENT_TYPES.has(a.type)) {
+      return fail(`unknown event type "${a && a.type}" in the batch's movements`);
+    }
+    if (a.type === 'dice_rolled') {
+      return fail('dice rolls are made with the roll operation — a batch cannot carry a roll');
+    }
+    if (a.type === 'chat_posted') {
+      return fail('chat is posted with the chat operation — a batch cannot carry a chat message');
+    }
+  }
+  const say = typeof input.say === 'string' ? input.say.trim() : '';
+
+  const at = input.at || Date.now();
+  const snap = snapshotRuntime(runtime);
+  const rollback = (error) => {
+    restoreRuntimeSnapshot(runtime, snap);
+    return fail(error);
+  };
+
+  for (let i = 0; i < actions.length; i++) {
+    const a = actions[i];
+    const r = appendAction(runtime, {
+      type: a.type,
+      actor: input.actor,
+      payload: a.payload || {},
+      idempotencyKey: a.key || null,
+      at,
+    });
+    if (!r.ok) {
+      return rollback(
+        `the batch was NOT applied — movement ${i + 1} (${a.type}) failed: ${r.error}`
+      );
+    }
+  }
+  if (say) {
+    const sayRes = appendAction(runtime, {
+      type: 'annotation',
+      actor: input.actor,
+      payload: { text: say },
+      at,
+    });
+    if (!sayRes.ok) return rollback(`the batch was NOT applied — the closing annotation failed: ${sayRes.error}`);
+  }
+  const et = endTurn(runtime, { actor: input.actor, at });
+  if (!et.ok) return rollback(`the batch was NOT applied — ending the GM turn failed: ${et.error}`);
+
+  const rec = {
+    actionCount: actions.length + (say ? 1 : 0),
+    closedEntrySeq: et.closedEntrySeq,
+    eventCount: runtime.state.eventCount,
+  };
+  if (key) runtime.idem[key] = { gmBatch: rec };
+  return { ok: true, duplicate: false, ...rec, state: summarize(runtime, input.actor) };
+}
+
 // ---------------------------------------------------------------------------
 // Ledger checkpoints: deriving a before-state that is not stored
 // ---------------------------------------------------------------------------
@@ -2802,7 +3656,7 @@ function rebuildFromCheckpoint(entries, index) {
   const state = structuredClone(snap);
   for (let i = base; i < index; i++) {
     for (const action of entries[i].actions) {
-      const res = applyEvent(state, structuredClone(action));
+      const res = applyEvent(state, structuredClone(action), { replay: true });
       if (!res.ok) {
         throw new Error(`checkpoint rebuild failed at entry ${i} action ${action.seq}: ${res.error}`);
       }
@@ -2839,7 +3693,7 @@ export function stateAtEntry(runtime, index) {
     const state = structuredClone(entries[j].prevState);
     for (let i = j; i < index; i++) {
       for (const action of entries[i].actions) {
-        const res = applyEvent(state, structuredClone(action));
+        const res = applyEvent(state, structuredClone(action), { replay: true });
         if (!res.ok) {
           throw new Error(`stateAtEntry fallback failed at entry ${i} action ${action.seq}: ${res.error}`);
         }
@@ -3004,7 +3858,7 @@ export function undoLastEntry(runtime, input = {}) {
 export function replayEntry(entry, baseState) {
   const state = structuredClone(baseState !== undefined ? baseState : entry.prevState);
   for (const action of entry.actions) {
-    const res = applyEvent(state, structuredClone(action));
+    const res = applyEvent(state, structuredClone(action), { replay: true });
     if (!res.ok) {
       throw new Error(`replay of entry ${entry.seq} failed at action ${action.seq}: ${res.error}`);
     }
@@ -3020,7 +3874,7 @@ export function replayEntry(entry, baseState) {
 export function foldLog(setup, tableId, entries) {
   const runtime = {
     setup,
-    config: { gm: false, gmUsername: null, brief: null },
+    config: normaliseConfig({ views: setup.views, split: setup.split, canvasColor: setup.canvasColor, canvasImage: setup.canvasImage }),
     state: createEmptyState(setup, tableId),
     entries: [],
     openEntry: null,
@@ -3072,7 +3926,7 @@ export function foldLog(setup, tableId, entries) {
         payload: action.payload,
         at: action.at,
         idempotencyKey: action.key,
-      });
+      }, { replay: true });
       if (!r.ok) throw new Error(`fold failed at action ${action.seq}: ${r.error}`);
     }
     if (runtime.openEntry && !entry.open) {
@@ -3451,8 +4305,7 @@ export function summarize(runtime, asUser = null) {
   const cfg = runtime.config || { gm: false, gmUsername: null, brief: null };
   // The table's most recent activity (latest ledger or pending action
   // time) — the directory sorts tables by it, so "in progress" reads as
-  // most-recent-first. There is no reliable "finished" flag in the data,
-  // and this deliberately does not invent one.
+  // most-recent-first.
   let lastActivityAt = null;
   const lastEntry = runtime.entries[runtime.entries.length - 1];
   if (lastEntry) {
@@ -3473,11 +4326,35 @@ export function summarize(runtime, asUser = null) {
     components: Object.values(state.components),
     pieces: redactPieces(runtime, state.pieces, asUser),
     markers: state.markers,
+    // The declared table lifecycle (18 Dec 2026): readyToStart is the
+    // Start press's marker; started is EVER started — derived from
+    // the ledger, so a game whose ending ruling cleared current_turn
+    // still reads as started, never as a fresh table; finished is
+    // the winner marker being set. Public facts like the pending
+    // count: the stamp (and through it the GM manager's backfill)
+    // reads them from here.
+    readyToStart: state.markers != null && state.markers.ready_to_start != null,
+    started: gameEverStarted(runtime.entries),
+    finished: state.markers != null && state.markers.winner != null,
     eventCount: state.eventCount,
     pieceSeq: state.pieceSeq,
     gmMode: !!cfg.gm,
     gmUsername: cfg.gm ? cfg.gmUsername : null,
     brief: cfg.gm ? cfg.brief : null,
+    // Canvas views + the split layout, when the table's setup declared
+    // them (snapshotted into the config at creation): rendering data
+    // for the client only. Absent entirely when undeclared, so an
+    // existing table's state read is byte-identical to before.
+    ...(cfg.views ? { views: cfg.views } : {}),
+    ...(cfg.split ? { split: cfg.split } : {}),
+    // The setup's declared canvas colour, snapshotted at creation;
+    // absent entirely when undeclared, like views/split above.
+    ...(cfg.canvasColor ? { canvasColor: cfg.canvasColor } : {}),
+    // The setup's declared canvas image (the mat), same rule.
+    ...(cfg.canvasImage ? { canvasImage: cfg.canvasImage } : {}),
+    // Editor play-mode previews carry the mark (see normaliseConfig);
+    // absent on every ordinary table.
+    ...(cfg.preview ? { preview: true } : {}),
     lastActivityAt,
     pending: redactPending(runtime, visiblePending(runtime, asUser), asUser),
     pendingCount: pendingTurnCount(runtime),
@@ -3529,6 +4406,13 @@ export function stampFromSummary(summary, pendingVersion) {
     players,
     playerCount: players.length,
     currentTurn: summary.markers ? (summary.markers.current_turn ?? null) : null,
+    // The declared lifecycle, carried so a stamp-derived reader (the
+    // GM manager's backfill above all) judges a table by the same
+    // ever-started / finished / ready facts the object itself uses —
+    // never by whether a turn marker happens to be set right now.
+    started: !!summary.started,
+    finished: !!summary.finished,
+    readyToStart: !!summary.readyToStart,
     // The phase's still-to-act list (public usernames, like
     // currentTurn) — an empty list means a declared phase whose
     // submissions are all in; null means no phase is active.
